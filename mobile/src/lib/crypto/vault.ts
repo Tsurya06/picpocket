@@ -63,6 +63,11 @@ class Vault {
     return this.vaultKey !== null;
   }
 
+  /** The passphrase behind the current key, used to derive other channels' keys. */
+  get currentPassphrase(): string | null {
+    return this.vaultPassphrase;
+  }
+
   private requireKey(): Uint8Array {
     if (!this.vaultKey) throw new Error('Unlock the vault first.');
     return this.vaultKey;

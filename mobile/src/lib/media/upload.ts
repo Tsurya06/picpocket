@@ -1,7 +1,7 @@
 /**
  * Picks photos/videos from the phone and uploads them in the same sealed format
  * the web app writes: a `TGP1M:` metadata caption, an optional `TGP1T:` preview
- * document and the encrypted origin as a `.bin` document.
+ * document and the encrypted original as a `.bin` document.
  */
 import * as ImagePicker from 'expo-image-picker';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
@@ -12,9 +12,9 @@ import { thumbCaptionFor } from '../telegram/captions';
 
 const THUMB_EDGE = 512;
 const THUMB_QUALITY = 0.8;
-const MAX_CAPTION_LENGTH = 120;
 const MAX_NAME_LENGTH = 120;
 const PAUSE_BETWEEN_UPLOADS_MS = 1200;
+/** The file is sealed in memory, so a bigger upload would run out of RAM first. */
 const MAX_IN_MEMORY_BYTES = 100 * 1024 * 1024;
 
 const sleep = (ms: number): Promise<void> =>
@@ -35,15 +35,10 @@ const trimName = (name: string): string => {
   return `${name.slice(0, Math.max(1, MAX_NAME_LENGTH - extension.length))}${extension}`;
 };
 
-const trimCaption = (caption: string | undefined): string | undefined => {
-  if (!caption) return undefined;
-  const trimmed = caption.trim().slice(0, MAX_CAPTION_LENGTH);
-  return trimmed.length > 0 ? trimmed : undefined;
+const fallbackName = (isVideo: boolean, index: number): string => {
+  const stamp = `${Date.now()}-${index}`;
+  return isVideo ? `video-${stamp}.mp4` : `photo-${stamp}.jpg`;
 };
-
-export interface PickResult {
-  readonly assets: readonly ImagePicker.ImagePickerAsset[];
-}
 
 export async function pickMedia(): Promise<readonly ImagePicker.ImagePickerAsset[]> {
   const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -91,31 +86,29 @@ export async function uploadAssets(
 ): Promise<UploadSummary> {
   const failed: { name: string; reason: string }[] = [];
   let uploaded = 0;
+  const total = assets.length;
+  const report = (name: string, fraction: number): void =>
+    onProgress({ total, completed: uploaded, currentName: name, fraction });
 
   for (let index = 0; index < assets.length; index += 1) {
     const asset = assets[index];
     if (!asset) continue;
     const isVideo = asset.type === 'video';
-    const name = trimName(
-      asset.fileName ?? `${isVideo ? 'video' : 'photo'}-${Date.now()}-${index}.${isVideo ? 'mp4' : 'jpg'}`,
-    );
-    onProgress({ total: assets.length, completed: uploaded, currentName: name, fraction: 0 });
+    const name = trimName(asset.fileName ?? fallbackName(isVideo, index));
+    report(name, 0);
 
     try {
-      // The whole file is sealed in memory on the phone, so a huge video would
-      // crash before Telegram ever sees it.
       if ((asset.fileSize ?? 0) > MAX_IN_MEMORY_BYTES) {
         throw new Error('Files above 100 MB must be uploaded from the web app.');
       }
       const bytes = new Uint8Array(await new File(asset.uri).arrayBuffer());
-      const mime = asset.mimeType ?? (isVideo ? 'video/mp4' : 'image/jpeg');
       const thumb = isVideo ? null : await makeThumbnail(asset.uri);
 
       const meta: VaultMetadata = {
         v: 1,
         mid: randomId(),
         name,
-        mime,
+        mime: asset.mimeType ?? (isVideo ? 'video/mp4' : 'image/jpeg'),
         kind: isVideo ? 'video' : 'photo',
         width: asset.width ?? 0,
         height: asset.height ?? 0,
@@ -124,15 +117,8 @@ export async function uploadAssets(
         ...(thumb ? { thumbMime: 'image/jpeg' } : {}),
       };
 
-      const caption = vault.encryptMeta(meta, channelId);
-
       if (thumb) {
-        onProgress({
-          total: assets.length,
-          completed: uploaded,
-          currentName: name,
-          fraction: 0.04,
-        });
+        report(name, 0.04);
         await telegramService.uploadEncrypted({
           channelId,
           bytes: vault.encryptBytes(thumb, channelId),
@@ -145,18 +131,12 @@ export async function uploadAssets(
         channelId,
         bytes: vault.encryptBytes(bytes, channelId),
         fileName: `${meta.mid}.bin`,
-        caption,
-        onProgress: (fraction) =>
-          onProgress({
-            total: assets.length,
-            completed: uploaded,
-            currentName: name,
-            fraction: 0.1 + fraction * 0.9,
-          }),
+        caption: vault.encryptMeta(meta, channelId),
+        onProgress: (fraction) => report(name, 0.1 + fraction * 0.9),
       });
 
       uploaded += 1;
-      onProgress({ total: assets.length, completed: uploaded, currentName: name, fraction: 1 });
+      report(name, 1);
       if (index + 1 < assets.length) await sleep(PAUSE_BETWEEN_UPLOADS_MS);
     } catch (failure) {
       failed.push({
@@ -168,5 +148,3 @@ export async function uploadAssets(
 
   return { uploaded, failed };
 }
-
-export { trimCaption };

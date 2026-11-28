@@ -134,6 +134,30 @@ export async function loadOriginalFile(
   return { uri, mimeType: item.mimeType };
 }
 
+/** Bytes currently held by preview and original caches. */
+export async function mediaCacheStats(): Promise<{ entries: number; bytes: number }> {
+  let entries = 0;
+  let bytes = 0;
+  for (const name of [THUMB_DIR, ORIGIN_DIR]) {
+    const folder = new Directory(Paths.cache, name);
+    if (!folder.exists) continue;
+    for (const entry of folder.list()) {
+      if (!(entry instanceof File)) continue;
+      entries += 1;
+      bytes += entry.size ?? 0;
+    }
+  }
+  return { entries, bytes };
+}
+
+/** Drops every cached preview and original; they are re-downloaded on demand. */
+export async function clearMediaCache(): Promise<void> {
+  for (const name of [THUMB_DIR, ORIGIN_DIR]) {
+    const folder = new Directory(Paths.cache, name);
+    if (folder.exists) folder.delete();
+  }
+}
+
 /** Copies a decrypted original into the app's documents so it survives cache clears. */
 export async function saveFileToDocuments(
   sourceUri: string,

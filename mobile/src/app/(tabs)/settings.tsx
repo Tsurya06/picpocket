@@ -1,16 +1,45 @@
-import { useState, type JSX } from 'react';
+import { useEffect, useState, type JSX } from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import Feather from '@expo/vector-icons/Feather';
 import { useVault } from '../../state/VaultProvider';
 import { ChannelPickerModal } from '../../components/ChannelPickerModal';
-import { Button, Card, Label, Notice, Screen, Value } from '../../ui';
+import { clearMediaCache, mediaCacheStats } from '../../lib/media/files';
+import { Button, Card, Label, Notice, Screen, Toggle, Value } from '../../ui';
 import { space, useStyles, useTheme, type Palette } from '../../theme';
 
+const formatBytes = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+};
+
 export default function SettingsScreen(): JSX.Element {
-  const { account, channel, lock, signOut, error } = useVault();
+  const { account, channel, selectedChannels, lock, signOut, error } = useVault();
   const [pickerOpen, setPickerOpen] = useState(false);
-  const { palette } = useTheme();
+  const [cache, setCache] = useState<{ entries: number; bytes: number } | null>(null);
+  const [clearing, setClearing] = useState(false);
+  const { mode, palette, toggle } = useTheme();
   const styles = useStyles(createStyles);
+
+  useEffect(() => {
+    void mediaCacheStats()
+      .then(setCache)
+      .catch(() => undefined);
+  }, []);
+
+  const clearCache = async (): Promise<void> => {
+    setClearing(true);
+    try {
+      await clearMediaCache();
+      setCache(await mediaCacheStats());
+    } finally {
+      setClearing(false);
+    }
+  };
+
+  const channelLabel =
+    selectedChannels.length > 1 ? `${selectedChannels.length} channels` : (channel?.title ?? 'None selected');
 
   return (
     <Screen style={styles.screen}>
@@ -28,17 +57,55 @@ export default function SettingsScreen(): JSX.Element {
         </Card>
 
         <Card
-          title="Vault channel"
-          subtitle="Everything is written into this one channel. Pick an existing private channel or create one in Telegram first."
+          title="Vault channels"
+          subtitle="Chats you pick become your photo library. New uploads go to the first one; photos already in them show up automatically."
         >
           <Label>Current</Label>
-          <Value>{channel ? channel.title : 'None selected'}</Value>
+          <Value>{channelLabel}</Value>
+          {selectedChannels.length > 1 ? (
+            <View style={styles.channelList}>
+              {selectedChannels.map((entry) => (
+                <Text key={entry.id} style={styles.muted} numberOfLines={1}>
+                  · {entry.title}
+                </Text>
+              ))}
+            </View>
+          ) : null}
           <Button
-            label="Choose channel"
+            label="Choose channels"
             variant="secondary"
             icon={<Feather name="folder" size={16} color={palette.ink} />}
             onPress={() => setPickerOpen(true)}
           />
+        </Card>
+
+        <Card title="Appearance">
+          <Toggle
+            label="Dark theme"
+            description="Softer on the eyes at night."
+            value={mode === 'dark'}
+            onValueChange={toggle}
+          />
+        </Card>
+
+        <Card title="On-device cache">
+          <Text style={styles.muted}>
+            Previews and the originals you opened are kept in the app cache. Originals are never
+            uploaded anywhere else; clearing just means they download again.
+          </Text>
+          <View style={styles.cacheRow}>
+            <Text style={styles.muted}>
+              {cache ? `${cache.entries} files · ${formatBytes(cache.bytes)}` : 'Measuring…'}
+            </Text>
+            <Button
+              label="Clear cache"
+              variant="secondary"
+              small
+              busy={clearing}
+              disabled={!cache || cache.entries === 0}
+              onPress={() => void clearCache()}
+            />
+          </View>
         </Card>
 
         <Card title="Security">
@@ -72,4 +139,11 @@ const createStyles = (colors: Palette) =>
     content: { padding: space(4), paddingBottom: space(12), gap: space(3) },
     muted: { fontSize: 12, color: colors.muted, lineHeight: 17, flexShrink: 1 },
     aboutRow: { flexDirection: 'row', gap: space(2), alignItems: 'flex-start' },
+    cacheRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: space(3),
+    },
+    channelList: { gap: 2 },
   });

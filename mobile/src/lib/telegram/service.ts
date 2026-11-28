@@ -489,6 +489,28 @@ class TelegramService {
     return null;
   }
 
+  /**
+   * Every distinct header in a channel. A channel can carry several when
+   * different vaults wrote to it, and each one is worth trying.
+   */
+  async findChannelHeaders(
+    channelId: string,
+    limit = 200,
+  ): Promise<{ messageId: number; header: ChannelHeader }[]> {
+    const messages = await this.getHistory(channelId, limit);
+    const seen = new Set<string>();
+    const headers: { messageId: number; header: ChannelHeader }[] = [];
+    for (const message of messages) {
+      const header = parseChannelHeader(message.text);
+      if (!header) continue;
+      const key = `${header.saltB64}:${header.verifierB64}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      headers.push({ messageId: message.id, header });
+    }
+    return headers;
+  }
+
   /** Finds a vault header anywhere in the account, used after a reinstall. */
   async findAnyVaultHeader(): Promise<{ channelId: string; header: ChannelHeader } | null> {
     const results = await withFloodWait(() =>

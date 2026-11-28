@@ -1,9 +1,8 @@
 /**
  * Channel picker with the same pieces as the web modal: search, refresh,
- * owner badges and "create new private vault channel". The mobile app stores
- * one vault channel, so choosing a row switches the whole app to it.
+ * owner badges, staged multi-select with Done, and "create a private channel".
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -29,7 +28,15 @@ export function ChannelPickerModal({
   visible,
   onClose,
 }: ChannelPickerModalProps): React.JSX.Element {
-  const { channels, channel, selectChannel, refreshChannels, createChannel, busy, error } = useVault();
+  const {
+    channels,
+    selectedChannels,
+    toggleChannel,
+    refreshChannels,
+    createChannel,
+    busy,
+    error,
+  } = useVault();
   const { palette } = useTheme();
   const styles = useStyles(createStyles);
 
@@ -37,6 +44,16 @@ export function ChannelPickerModal({
   const [showCreate, setShowCreate] = useState(false);
   const [title, setTitle] = useState('My PicPocket');
   const [localError, setLocalError] = useState<string | null>(null);
+
+  /** Staged selection: taps only change this draft until Done is pressed. */
+  const [draft, setDraft] = useState<Set<string>>(() => new Set());
+  const wasVisible = useRef(false);
+  useEffect(() => {
+    if (visible && !wasVisible.current) {
+      setDraft(new Set(selectedChannels.map((entry) => entry.id)));
+    }
+    wasVisible.current = visible;
+  }, [selectedChannels, visible]);
 
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -46,14 +63,25 @@ export function ChannelPickerModal({
     );
   }, [channels, search]);
 
-  const choose = async (id: string, name: string): Promise<void> => {
-    setLocalError(null);
-    try {
-      await selectChannel({ id, title: name });
-      onClose();
-    } catch (failure) {
-      setLocalError(failure instanceof Error ? failure.message : 'Could not select that channel.');
+  const toggleDraft = (id: string): void => {
+    setDraft((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const commit = (): void => {
+    for (const entry of selectedChannels) {
+      if (!draft.has(entry.id)) toggleChannel(entry);
     }
+    for (const entry of channels) {
+      if (draft.has(entry.id) && !selectedChannels.some((chosen) => chosen.id === entry.id)) {
+        toggleChannel({ id: entry.id, title: entry.title });
+      }
+    }
+    onClose();
   };
 
   const create = async (): Promise<void> => {
@@ -64,10 +92,10 @@ export function ChannelPickerModal({
     }
     setLocalError(null);
     try {
-      await createChannel(trimmed);
+      const created = await createChannel(trimmed);
+      setDraft((current) => new Set(current).add(created.id));
       setShowCreate(false);
       setTitle('My PicPocket');
-      onClose();
     } catch (failure) {
       setLocalError(
         failure instanceof Error ? failure.message : 'Telegram refused to create the channel.',
@@ -79,7 +107,7 @@ export function ChannelPickerModal({
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
         <View style={styles.topBar}>
-          <Text style={styles.title}>Choose your photo channel</Text>
+          <Text style={styles.title}>Choose your photo channels</Text>
           <View style={styles.topActions}>
             <Pressable
               accessibilityLabel="Refresh channel list"
@@ -122,11 +150,13 @@ export function ChannelPickerModal({
 
           <View style={styles.list}>
             {filtered.map((entry) => {
-              const active = entry.id === channel?.id;
+              const active = draft.has(entry.id);
               return (
                 <Pressable
                   key={entry.id}
-                  onPress={() => void choose(entry.id, entry.title)}
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: active }}
+                  onPress={() => toggleDraft(entry.id)}
                   style={[styles.row, active && styles.rowActive]}
                 >
                   <View style={styles.avatar}>
@@ -139,9 +169,7 @@ export function ChannelPickerModal({
                       <Text style={styles.rowTitle} numberOfLines={1}>
                         {entry.title}
                       </Text>
-                      {entry.isCreator ? (
-                        <Text style={styles.owner}>Owner</Text>
-                      ) : null}
+                      {entry.isCreator ? <Text style={styles.owner}>Owner</Text> : null}
                     </View>
                     <Text style={styles.rowMeta}>
                       {entry.kind === 'supergroup'
@@ -198,6 +226,18 @@ export function ChannelPickerModal({
             />
           )}
         </ScrollView>
+
+        <View style={styles.footer}>
+          <Text style={styles.footerText}>
+            {draft.size === 0
+              ? 'Nothing selected yet'
+              : `${draft.size} chat${draft.size === 1 ? '' : 's'} selected`}
+          </Text>
+          <View style={styles.footerActions}>
+            <Button label="Cancel" variant="ghost" small onPress={onClose} />
+            <Button label="Done" small disabled={draft.size === 0} onPress={commit} />
+          </View>
+        </View>
       </SafeAreaView>
     </Modal>
   );
@@ -222,7 +262,7 @@ const createStyles = (colors: Palette) =>
       justifyContent: 'center',
       borderRadius: radius.pill,
     },
-    content: { padding: space(4), gap: space(3), paddingBottom: space(10) },
+    content: { padding: space(4), gap: space(3), paddingBottom: space(8) },
     searchRow: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -310,4 +350,18 @@ const createStyles = (colors: Palette) =>
       backgroundColor: colors.bg,
       minHeight: 44,
     },
+    footer: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: space(3),
+      paddingHorizontal: space(4),
+      paddingTop: space(3),
+      paddingBottom: space(3),
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: colors.border,
+      backgroundColor: colors.elevated,
+    },
+    footerText: { fontSize: 12, color: colors.muted, flexShrink: 1 },
+    footerActions: { flexDirection: 'row', alignItems: 'center', gap: space(2) },
   });

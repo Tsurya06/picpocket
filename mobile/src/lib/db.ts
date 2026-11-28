@@ -38,6 +38,11 @@ const open = async (): Promise<SQLite.SQLiteDatabase> => {
         messageId INTEGER,
         PRIMARY KEY (channelId, path)
       );
+      CREATE TABLE IF NOT EXISTS channel_keys (
+        channelId TEXT PRIMARY KEY NOT NULL,
+        saltB64 TEXT NOT NULL,
+        verifierB64 TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS whatsapp_backups (
         channelId TEXT PRIMARY KEY NOT NULL,
         dbSignature TEXT,
@@ -89,6 +94,33 @@ export async function getJsonSetting<T>(key: string): Promise<T | null> {
 
 export async function setJsonSetting(key: string, value: unknown): Promise<void> {
   await setSetting(key, JSON.stringify(value));
+}
+
+export interface ChannelKeyRow {
+  readonly channelId: string;
+  readonly saltB64: string;
+  readonly verifierB64: string;
+}
+
+/** Header of a channel sealed with another passphrase, remembered for the unlock prompt. */
+export async function getChannelKeyRow(channelId: string): Promise<ChannelKeyRow | null> {
+  const db = await open();
+  return db.getFirstAsync<ChannelKeyRow>(
+    'SELECT channelId, saltB64, verifierB64 FROM channel_keys WHERE channelId = ?',
+    channelId,
+  );
+}
+
+export async function putChannelKeyRow(row: ChannelKeyRow): Promise<void> {
+  const db = await open();
+  await db.runAsync(
+    `INSERT INTO channel_keys (channelId, saltB64, verifierB64) VALUES (?, ?, ?)
+     ON CONFLICT(channelId) DO UPDATE SET
+       saltB64 = excluded.saltB64, verifierB64 = excluded.verifierB64`,
+    row.channelId,
+    row.saltB64,
+    row.verifierB64,
+  );
 }
 
 export async function listWhatsAppFiles(channelId: string): Promise<WhatsAppFileRow[]> {

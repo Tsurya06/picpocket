@@ -114,16 +114,9 @@ export function MediaViewer({
   };
 
   const confirmDelete = (): void => {
-    if (item.packed) {
-      Alert.alert(
-        'Packed in a bundle',
-        'This item lives inside an encrypted bundle. Remove it from the web app, which rewrites the bundle index.',
-      );
-      return;
-    }
     Alert.alert(
       'Delete from the channel?',
-      `This removes the message for everyone in #${item.channelTitle}. It cannot be undone.`,
+      `This removes the item for everyone in “${item.channelTitle}”. It cannot be undone.`,
       [
         { text: 'Cancel', style: 'cancel' },
         {

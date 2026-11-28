@@ -59,6 +59,9 @@ interface VaultContextValue {
   readonly hasVault: boolean;
   readonly account: TelegramAccount | null;
   readonly channels: readonly ChannelSummary[];
+  /** Every chat in the gallery, in the order the user picked them. */
+  readonly selectedChannels: readonly ChannelChoice[];
+  /** First selected channel: the upload and WhatsApp-backup target. */
   readonly channel: ChannelChoice | null;
   readonly folder: FolderChoice | null;
   readonly media: WhatsAppMediaSelection;
@@ -74,8 +77,8 @@ interface VaultContextValue {
   submitLoginCode: (code: string) => Promise<{ passwordNeeded: boolean }>;
   submitLoginPassword: (password: string) => Promise<void>;
   refreshChannels: () => Promise<void>;
-  selectChannel: (choice: ChannelChoice) => Promise<void>;
-  createChannel: (title: string) => Promise<void>;
+  toggleChannel: (choice: ChannelChoice) => void;
+  createChannel: (title: string) => Promise<ChannelChoice>;
   saveFolder: (choice: FolderChoice | null) => Promise<void>;
   setMedia: (next: WhatsAppMediaSelection) => void;
   setAutoSync: (enabled: boolean) => Promise<void>;
@@ -111,7 +114,9 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const [hasVault, setHasVault] = useState(false);
   const [account, setAccount] = useState<TelegramAccount | null>(null);
   const [channels, setChannels] = useState<readonly ChannelSummary[]>([]);
-  const [channel, setChannel] = useState<ChannelChoice | null>(null);
+  const [selectedChannels, setSelectedChannels] = useState<ChannelChoice[]>([]);
+  /** The primary channel: uploads and the WhatsApp backup go here. */
+  const channel = selectedChannels[0] ?? null;
   const [folder, setFolder] = useState<FolderChoice | null>(null);
   const [media, setMediaState] = useState<WhatsAppMediaSelection>(NO_MEDIA_SELECTION);
   const [autoSync, setAutoSyncState] = useState(false);
@@ -126,70 +131,44 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   // Bundled with the app, so signing in is just "phone number → code".
   const readCredentials = useCallback(async (): Promise<TelegramCredentials> => appCredentials, []);
 
-  /**
-   * Prepares the selected channel. Like the web app, another vault's header in
-   * the channel is never a reason to refuse the switch: our own header is
-   * published next to it and the vault key stays usable.
-   */
-  const ensureVaultHeader = useCallback(async (channelId: string): Promise<void> => {
-    const profile = await getJsonSetting<VaultProfile>('vaultProfile');
-    if (!profile) return;
-    try {
-      const existing = await telegramService.findChannelHeader(channelId);
-      if (
-        existing &&
-        (await vault.syncChannelHeader(
-          channelId,
-          existing.header.saltB64,
-          existing.header.verifierB64,
-        ))
-      ) {
-        return;
-      }
-      await telegramService.publishChannelHeader(channelId, {
-        v: 1,
-        saltB64: profile.saltB64,
-        verifierB64: profile.verifierB64,
-      });
-    } catch {
-      // Read-only or offline: the switch still goes through, the vault key is
-      // the fallback for every upload and download.
-    }
+  /** Saved gallery selection, including the single-channel format from older builds. */
+  const readSavedChannels = useCallback(async (): Promise<ChannelChoice[]> => {
+    const saved = await readOr(() => getJsonSetting<ChannelChoice[]>('channels'), null);
+    if (Array.isArray(saved)) return saved;
+    const legacy = await readOr(() => getJsonSetting<ChannelChoice>('channel'), null);
+    return legacy ? [legacy] : [];
+  }, []);
+
+  const persistChannels = useCallback(async (next: readonly ChannelChoice[]): Promise<void> => {
+    await setJsonSetting('channels', next);
   }, []);
 
   const loadChannels = useCallback(
-    async (preferred: ChannelChoice | null): Promise<void> => {
+    async (preferred: readonly ChannelChoice[] | null): Promise<void> => {
       const list = await telegramService.listChannels();
       setChannels(list);
-      const saved = preferred ?? (await getJsonSetting<ChannelChoice>('channel'));
-      if (saved && list.some((entry) => entry.id === saved.id)) {
-        setChannel(saved);
+      const saved = preferred ?? (await readSavedChannels());
+      const valid = saved.filter((choice) => list.some((entry) => entry.id === choice.id));
+      if (valid.length > 0) {
+        setSelectedChannels(valid);
         setInfo(null);
+        await persistChannels(valid);
         return;
       }
-      // Only a channel the account can post to is a usable vault: publishing
-      // the header into a read-only channel used to abort the whole login.
+      // A chat the account can post to is the best first library.
       const fallback =
         list.find((entry) => entry.isCreator) ??
         list.find((entry) => entry.isAdmin) ??
         list[0];
-      if (fallback) {
-        const choice = { id: fallback.id, title: fallback.title };
-        setChannel(choice);
-        await setJsonSetting('channel', choice);
-        try {
-          await ensureVaultHeader(choice.id);
-          setInfo(null);
-        } catch (failure) {
-          setChannel(null);
-          await removeSetting('channel');
-          setInfo(
-            `Could not use "${fallback.title}" for the vault (${cipherErrorMessage(failure)}). Pick a channel you own in Settings.`,
-          );
-        }
+      if (!fallback) {
+        setSelectedChannels([]);
+        return;
       }
+      const choice = { id: fallback.id, title: fallback.title };
+      setSelectedChannels([choice]);
+      await persistChannels([choice]);
     },
-    [ensureVaultHeader],
+    [persistChannels, readSavedChannels],
   );
 
   const boot = useCallback(async (): Promise<void> => {
@@ -422,38 +401,29 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const refreshChannels = useCallback(async (): Promise<void> => {
     setBusy(true);
     try {
-      await loadChannels(channel);
+      await loadChannels(selectedChannels);
     } catch (failure) {
       setError(cipherErrorMessage(failure));
     } finally {
       setBusy(false);
     }
-  }, [channel, loadChannels]);
+  }, [loadChannels, selectedChannels]);
 
-  const selectChannel = useCallback(
-    async (choice: ChannelChoice): Promise<void> => {
-      // Switch first so the tap always shows a result, then prepare the header.
-      setBusy(true);
-      setError(null);
-      setInfo(null);
-      setChannel(choice);
-      await setJsonSetting('channel', choice);
-      try {
-        await ensureVaultHeader(choice.id);
-      } catch (failure) {
-        setInfo(
-          `Switched to "${choice.title}", but its vault header could not be prepared: ${cipherErrorMessage(failure)}`,
-        );
-      } finally {
-        setBusy(false);
-      }
-    },
-    [ensureVaultHeader],
-  );
+  /** Adds or removes one gallery channel; switching is never blocked. */
+  const toggleChannel = useCallback((choice: ChannelChoice): void => {
+    setInfo(null);
+    setSelectedChannels((current) => {
+      const next = current.some((entry) => entry.id === choice.id)
+        ? current.filter((entry) => entry.id !== choice.id)
+        : [...current, choice];
+      void persistChannels(next);
+      return next;
+    });
+  }, [persistChannels]);
 
   /** Same "new private vault channel" action the web picker offers. */
   const createChannel = useCallback(
-    async (title: string): Promise<void> => {
+    async (title: string): Promise<ChannelChoice> => {
       setBusy(true);
       setError(null);
       try {
@@ -470,7 +440,15 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
             },
           ].sort((a, b) => a.title.localeCompare(b.title)),
         );
-        await selectChannel({ id: created.id, title: created.title });
+        const choice = { id: created.id, title: created.title };
+        setSelectedChannels((current) => {
+          const next = current.some((entry) => entry.id === choice.id)
+            ? current
+            : [...current, choice];
+          void persistChannels(next);
+          return next;
+        });
+        return choice;
       } catch (failure) {
         setError(cipherErrorMessage(failure));
         throw failure;
@@ -478,7 +456,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         setBusy(false);
       }
     },
-    [selectChannel],
+    [persistChannels],
   );
 
   const saveFolder = useCallback(async (choice: FolderChoice | null): Promise<void> => {
@@ -523,7 +501,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     await removeSetting('session');
     setAccount(null);
     setChannels([]);
-    setChannel(null);
+    setSelectedChannels([]);
+    await removeSetting('channels');
     await removeSetting('channel');
     vault.lock();
     setStage('unlock');
@@ -544,6 +523,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       hasVault,
       account,
       channels,
+      selectedChannels,
       channel,
       folder,
       media,
@@ -559,7 +539,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       submitLoginCode,
       submitLoginPassword,
       refreshChannels,
-      selectChannel,
+      toggleChannel,
       createChannel,
       saveFolder,
       setMedia,
@@ -579,6 +559,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       hasVault,
       account,
       channels,
+      selectedChannels,
       channel,
       folder,
       media,
@@ -594,7 +575,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       submitLoginCode,
       submitLoginPassword,
       refreshChannels,
-      selectChannel,
+      toggleChannel,
       createChannel,
       saveFolder,
       setMedia,

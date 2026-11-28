@@ -1,0 +1,234 @@
+/**
+ * Per-channel vault keys, the same idea as the web `useChannelVaults`.
+ *
+ * The first device to open a channel publishes a `TGP1H:` header holding the
+ * salt and verifier of the owner's vault. A channel sealed with a different
+ * passphrase is marked locked instead of breaking the grid, and can be opened
+ * for this session from the gallery banner.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getChannelKeyRow, getJsonSetting, putChannelKeyRow } from '../lib/db';
+import { vault } from '../lib/crypto/vault';
+import { telegramService } from '../lib/telegram/service';
+
+export type ChannelVaultState = 'checking' | 'ready' | 'locked';
+
+export interface ChannelVaultApi {
+  readonly states: ReadonlyMap<string, ChannelVaultState>;
+  /** Channels whose header exists but needs another passphrase. */
+  readonly lockedIds: readonly string[];
+  /** False while the per-channel header scan is still running. */
+  readonly settled: boolean;
+  /** Bumped whenever a channel key becomes available, so the grid re-decodes. */
+  readonly version: number;
+  readonly error: string | null;
+  readonly unlock: (channelId: string, passphrase: string) => Promise<boolean>;
+  readonly recheck: () => void;
+}
+
+interface VaultProfile {
+  readonly saltB64: string;
+  readonly verifierB64: string;
+}
+
+const describe = (failure: unknown): string =>
+  failure instanceof Error && failure.message
+    ? failure.message
+    : 'Something went wrong reading this channel.';
+
+export function useChannelVaults(options: {
+  readonly channelIds: readonly string[];
+  readonly enabled: boolean;
+}): ChannelVaultApi {
+  const { channelIds, enabled } = options;
+  const idKey = useMemo(() => [...channelIds].sort().join('|'), [channelIds]);
+  const ids = useMemo(() => (idKey.length === 0 ? [] : idKey.split('|')), [idKey]);
+
+  const [states, setStates] = useState<Map<string, ChannelVaultState>>(new Map());
+  const [settled, setSettled] = useState(false);
+  const [version, setVersion] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [recheckToken, setRecheckToken] = useState(0);
+
+  const runRef = useRef(0);
+  /** Channels already opened with our key, so a rescan does not re-trigger reloads. */
+  const readyRef = useRef(new Set<string>());
+
+  const mark = useCallback((channelId: string, state: ChannelVaultState) => {
+    setStates((current) => {
+      if (current.get(channelId) === state) return current;
+      const next = new Map(current);
+      next.set(channelId, state);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!enabled || ids.length === 0) {
+      setStates(new Map());
+      setSettled(true);
+      return;
+    }
+
+    const run = runRef.current + 1;
+    runRef.current = run;
+    let cancelled = false;
+    const alive = (): boolean => !cancelled && runRef.current === run;
+
+    // Keep anything already resolved instead of flashing "checking".
+    setStates((current) => {
+      const next = new Map<string, ChannelVaultState>();
+      for (const id of ids) next.set(id, current.get(id) ?? 'checking');
+      return next;
+    });
+    setSettled(false);
+    setError(null);
+
+    void (async () => {
+      const profile = await getJsonSetting<VaultProfile>('vaultProfile');
+      if (!alive() || !profile) return;
+      let opened = 0;
+
+      for (const channelId of ids) {
+        if (!alive()) return;
+        try {
+          const cached = await getChannelKeyRow(channelId);
+          if (!alive()) return;
+
+          if (
+            cached &&
+            (await vault.syncChannelHeader(channelId, cached.saltB64, cached.verifierB64))
+          ) {
+            if (!readyRef.current.has(channelId)) {
+              readyRef.current.add(channelId);
+              opened += 1;
+            }
+            mark(channelId, 'ready');
+            continue;
+          }
+
+          const headers = await telegramService.findChannelHeaders(channelId);
+          if (!alive()) return;
+
+          let matched = false;
+          for (const candidate of headers) {
+            if (await vault.syncChannelHeader(channelId, candidate.header.saltB64, candidate.header.verifierB64)) {
+              if (!alive()) return;
+              await putChannelKeyRow({ channelId, ...candidate.header });
+              if (!readyRef.current.has(channelId)) {
+                readyRef.current.add(channelId);
+                opened += 1;
+              }
+              matched = true;
+              mark(channelId, 'ready');
+              break;
+            }
+          }
+          if (matched) continue;
+
+          // Nothing here opens with our passphrase: publish ours next to the
+          // other vault's header so our own uploads stay readable elsewhere.
+          if (!headers.some((entry) => entry.header.saltB64 === profile.saltB64)) {
+            try {
+              await telegramService.publishChannelHeader(channelId, {
+                v: 1,
+                saltB64: profile.saltB64,
+                verifierB64: profile.verifierB64,
+              });
+            } catch {
+              // Read-only channel: the primary key is still the fallback.
+            }
+          }
+          if (!alive()) return;
+
+          const first = headers[0];
+          if (first) {
+            await putChannelKeyRow({ channelId, ...first.header });
+            mark(channelId, 'locked');
+          } else {
+            readyRef.current.add(channelId);
+            mark(channelId, 'ready');
+          }
+        } catch (failure) {
+          if (!alive()) return;
+          setError(describe(failure));
+          mark(channelId, 'locked');
+        }
+      }
+
+      if (!alive()) return;
+      setSettled(true);
+      if (opened > 0) setVersion((value) => value + 1);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, ids, mark, recheckToken]);
+
+  /**
+   * Unlocks one channel for this session. Works even without a cached header:
+   * Telegram is searched on demand. The primary vault is never replaced.
+   */
+  const unlock = useCallback(
+    async (channelId: string, passphrase: string): Promise<boolean> => {
+      setError(null);
+      try {
+        const candidates: { saltB64: string; verifierB64: string }[] = [];
+        const cached = await getChannelKeyRow(channelId);
+        if (cached) candidates.push(cached);
+
+        try {
+          const headers = await telegramService.findChannelHeaders(channelId);
+          for (const entry of headers) candidates.push(entry.header);
+        } catch (failure) {
+          if (candidates.length === 0) throw failure;
+        }
+
+        if (candidates.length === 0) {
+          setError(
+            'This channel has not published a vault header yet. Press refresh after the device that uploaded to it opens PicPocket once.',
+          );
+          return false;
+        }
+
+        const seen = new Set<string>();
+        for (const candidate of candidates) {
+          const key = `${candidate.saltB64}:${candidate.verifierB64}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          try {
+            await vault.unlockChannel(
+              channelId,
+              passphrase,
+              candidate.saltB64,
+              candidate.verifierB64,
+            );
+            await putChannelKeyRow({ channelId, ...candidate });
+            readyRef.current.add(channelId);
+            mark(channelId, 'ready');
+            setVersion((value) => value + 1);
+            return true;
+          } catch {
+            // Belongs to another vault; try the next header.
+          }
+        }
+
+        setError('That passphrase does not unlock this channel.');
+        return false;
+      } catch (failure) {
+        setError(describe(failure));
+        return false;
+      }
+    },
+    [mark],
+  );
+
+  const recheck = useCallback(() => {
+    setRecheckToken((value) => value + 1);
+  }, []);
+
+  const lockedIds = ids.filter((id) => states.get(id) === 'locked');
+
+  return { states, lockedIds, settled, version, error, unlock, recheck };
+}
