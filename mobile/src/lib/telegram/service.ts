@@ -73,6 +73,21 @@ export interface ChannelMediaBatch {
   readonly next?: TimelineOffset;
 }
 
+export interface UploadDirectInput {
+  readonly channelId: string;
+  readonly bytes: Uint8Array;
+  readonly fileName: string;
+  readonly fileMime: string;
+  readonly kind: 'photo' | 'video' | 'file';
+  readonly width?: number;
+  readonly height?: number;
+  readonly duration?: number;
+  readonly caption?: string;
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (fraction: number) => void;
+  readonly onFloodWait?: (seconds: number) => void;
+}
+
 export interface UploadInput {
   readonly channelId: string;
   readonly bytes: Uint8Array;
@@ -557,6 +572,49 @@ class TelegramService {
             fileName: input.fileName,
             fileMime: 'application/octet-stream',
           }),
+          input.caption ? { caption: input.caption } : {},
+        ),
+      input.onFloodWait,
+    );
+    return message.id;
+  }
+
+  /**
+   * Direct (unencrypted) upload, like the web's "direct uploads" mode: the
+   * bytes are posted as a normal Telegram photo, video or document.
+   */
+  async uploadDirect(input: UploadDirectInput): Promise<number> {
+    const client = this.requireClient();
+    const chat = await this.resolveChat(input.channelId);
+    const uploaded = await client.uploadFile({
+      file: input.bytes,
+      fileName: input.fileName,
+      fileMime: input.fileMime,
+      progressCallback: (done: number, total: number) => {
+        input.onProgress?.(total > 0 ? done / total : 0);
+      },
+      ...(input.signal ? { abortSignal: input.signal } : {}),
+    });
+
+    const media =
+      input.kind === 'photo'
+        ? InputMedia.photo(uploaded)
+        : input.kind === 'video'
+          ? InputMedia.video(uploaded, {
+              ...(input.width ? { width: input.width } : {}),
+              ...(input.height ? { height: input.height } : {}),
+              ...(input.duration ? { duration: input.duration } : {}),
+            })
+          : InputMedia.document(uploaded, {
+              fileName: input.fileName,
+              fileMime: input.fileMime,
+            });
+
+    const message = await withFloodWait(
+      () =>
+        client.sendMedia(
+          chat.inputPeer,
+          media,
           input.caption ? { caption: input.caption } : {},
         ),
       input.onFloodWait,

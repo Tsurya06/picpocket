@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchTimelinePage } from '../lib/media/timeline';
 import type { MediaItem } from '../lib/media/types';
+import { loadTimelineCache, saveTimelineCache } from '../lib/db';
 import type { TimelineOffset } from '../lib/telegram/service';
 
 export interface PhotoTimelineApi {
@@ -41,6 +42,17 @@ export function usePhotoTimeline(options: {
   const ids = useMemo(() => (key.length === 0 ? [] : key.split('|')), [key]);
 
   const [items, setItems] = useState<MediaItem[]>([]);
+  /** Mirrors `items` so a page can be cached without another state read. */
+  const itemsRef = useRef<MediaItem[]>([]);
+  /** How many items per channel are kept for an offline first paint. */
+  const CACHE_LIMIT = 300;
+
+  const commitItems = useCallback((updater: (current: MediaItem[]) => MediaItem[]): MediaItem[] => {
+    const next = updater(itemsRef.current);
+    itemsRef.current = next;
+    setItems(next);
+    return next;
+  }, []);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -77,11 +89,19 @@ export function usePhotoTimeline(options: {
       cursors.current.set(result.channelId, result.next ?? null);
     }
 
-    setItems((current) => {
+    const next = commitItems((current) => {
       const merged = new Map(current.map((item) => [item.id, item]));
       for (const item of incoming) merged.set(item.id, item);
       return [...merged.values()].sort((a, b) => b.takenAt - a.takenAt);
     });
+
+    // Keep the newest page per channel so the gallery opens offline.
+    for (const result of results) {
+      const cached = next
+        .filter((item) => item.channelId === result.channelId)
+        .slice(0, CACHE_LIMIT);
+      void saveTimelineCache(result.channelId, cached).catch(() => undefined);
+    }
     setSkipped((current) => current + missing);
     setHasMore([...cursors.current.values()].some((cursor) => cursor !== null));
     if (firstError) setError(firstError);
@@ -91,7 +111,7 @@ export function usePhotoTimeline(options: {
     if (!enabled || ids.length === 0) {
       generation.current += 1;
       cursors.current = new Map();
-      setItems([]);
+      commitItems(() => []);
       setSkipped(0);
       setLoading(false);
       setLoadingMore(false);
@@ -104,14 +124,24 @@ export function usePhotoTimeline(options: {
     generation.current = current;
     cursors.current = new Map();
     busy.current = true;
-    setItems([]);
+    commitItems(() => []);
     setSkipped(0);
     setLoading(true);
     setLoadingMore(false);
     setHasMore(false);
     setError(null);
 
+    // Paint the last known page immediately, then refresh from Telegram.
     void (async () => {
+      const cached = await Promise.all(
+        ids.map(async (id) => ({ id, items: await loadTimelineCache<MediaItem>(id) })),
+      );
+      if (generation.current !== current) return;
+      const offline = cached
+        .flatMap((entry) => entry.items)
+        .sort((a, b) => b.takenAt - a.takenAt);
+      if (offline.length > 0) commitItems(() => offline);
+
       const results = await Promise.all(ids.map((id) => fetchPage(id)));
       if (generation.current !== current) return;
       apply(results);
@@ -149,14 +179,26 @@ export function usePhotoTimeline(options: {
   const removeItems = useCallback((removing: readonly string[]) => {
     if (removing.length === 0) return;
     const set = new Set(removing);
-    setItems((current) => current.filter((item) => !set.has(item.id)));
-  }, []);
+    const next = commitItems((current) => current.filter((item) => !set.has(item.id)));
+    for (const id of ids) {
+      void saveTimelineCache(
+        id,
+        next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT),
+      ).catch(() => undefined);
+    }
+  }, [CACHE_LIMIT, commitItems, ids]);
 
   const updateItems = useCallback((updates: readonly MediaItem[]) => {
     if (updates.length === 0) return;
     const byId = new Map(updates.map((item) => [item.id, item]));
-    setItems((current) => current.map((item) => byId.get(item.id) ?? item));
-  }, []);
+    const next = commitItems((current) => current.map((item) => byId.get(item.id) ?? item));
+    for (const id of ids) {
+      void saveTimelineCache(
+        id,
+        next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT),
+      ).catch(() => undefined);
+    }
+  }, [CACHE_LIMIT, commitItems, ids]);
 
   return {
     items,

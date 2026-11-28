@@ -14,11 +14,20 @@ import {
   sealGcm,
 } from './aes';
 import { concatBytes, fromBase64Url, toBase64Url, utf8ToBytes } from '../encoding';
+import {
+  createRecovery,
+  recoverVaultKey,
+  unwrapPassphrase,
+  wrapPassphrase,
+  VERIFIER_PLAINTEXT,
+  VERIFIER_PREFIX,
+  type PassphraseWrap,
+  type VaultRecovery,
+} from './recovery';
 
 export const MAGIC = new Uint8Array([0x54, 0x47, 0x50, 0x31]); // "TGP1"
 const META_PREFIX = 'TGP1M:';
-const VERIFIER_PREFIX = 'TGP1V:';
-const VERIFIER_PLAINTEXT = 'vault-photos:key-check:v1';
+export type { PassphraseWrap, VaultRecovery };
 
 export interface VaultMetadata {
   readonly v: 1;
@@ -90,13 +99,19 @@ class Vault {
     options: {
       saltB64?: string;
       verifierB64?: string;
+      passphraseWrap?: PassphraseWrap;
       onProgress?: (fraction: number) => void;
     } = {},
   ): Promise<{ saltB64: string; verifierB64: string }> {
     const salt = options.saltB64 ? fromBase64Url(options.saltB64) : randomBytes(SALT_BYTES);
     if (salt.byteLength !== SALT_BYTES) throw new Error('Invalid vault salt.');
 
-    const key = await deriveKey(passphrase, salt, { onProgress: options.onProgress });
+    // A reset vault opens with the new passphrase, which unwraps the original
+    // one so legacy per-channel keys still derive exactly as before.
+    const effective = options.passphraseWrap
+      ? await unwrapPassphrase(passphrase, options.passphraseWrap)
+      : passphrase;
+    const key = await deriveKey(effective, salt, { onProgress: options.onProgress });
     if (options.verifierB64) {
       const verifier = options.verifierB64;
       if (!verifier.startsWith(VERIFIER_PREFIX)) throw new Error('Invalid vault verifier.');
@@ -112,18 +127,50 @@ class Vault {
         throw new Error('That passphrase does not unlock this vault. Check it and try again.');
       }
       this.vaultKey = key;
-      this.vaultPassphrase = passphrase;
+      this.vaultPassphrase = effective;
       return { saltB64: toBase64Url(salt), verifierB64: verifier };
     }
 
     this.vaultKey = key;
-    this.vaultPassphrase = passphrase;
+    this.vaultPassphrase = effective;
     return { saltB64: toBase64Url(salt), verifierB64: this.sealVerifier(key) };
+  }
+
+  /** Builds the 24 words that encode this vault's key (web-compatible). */
+  async createRecovery(saltB64: string): Promise<{ words: string; recovery: VaultRecovery }> {
+    if (!this.vaultPassphrase) throw new Error('Unlock the vault first.');
+    return createRecovery(this.vaultPassphrase, saltB64);
+  }
+
+  /** Opens the vault from its 24 words, without asking for the passphrase. */
+  async unlockWithRecovery(
+    words: string,
+    recovery: VaultRecovery,
+    saltB64: string,
+    verifierB64: string,
+  ): Promise<{ saltB64: string; verifierB64: string }> {
+    const salt = fromBase64Url(saltB64);
+    if (salt.byteLength !== SALT_BYTES) throw new Error('Invalid vault salt.');
+    const { key, passphrase } = await recoverVaultKey(words, recovery, verifierB64);
+    this.vaultKey = key;
+    this.vaultPassphrase = passphrase;
+    return { saltB64, verifierB64 };
+  }
+
+  /** Seals the current passphrase under a new one, for the recovery reset. */
+  async createPassphraseWrap(newPassphrase: string): Promise<PassphraseWrap> {
+    if (!this.vaultPassphrase) throw new Error('Unlock the vault first.');
+    return wrapPassphrase(this.vaultPassphrase, newPassphrase);
   }
 
   sealVerifier(key: Uint8Array = this.requireKey()): string {
     const sealed = sealGcm(key, utf8ToBytes(VERIFIER_PLAINTEXT));
     return `${VERIFIER_PREFIX}${toBase64Url(sealed)}`;
+  }
+
+  /** The currently unlocked passphrase, used to publish vault headers. */
+  get passphrase(): string | null {
+    return this.vaultPassphrase;
   }
 
   /** Tries the already-unlocked passphrase against a channel's published header. */

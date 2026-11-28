@@ -43,6 +43,11 @@ const open = async (): Promise<SQLite.SQLiteDatabase> => {
         saltB64 TEXT NOT NULL,
         verifierB64 TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS timeline_cache (
+        channelId TEXT PRIMARY KEY NOT NULL,
+        payload TEXT NOT NULL,
+        updatedAt INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS whatsapp_backups (
         channelId TEXT PRIMARY KEY NOT NULL,
         dbSignature TEXT,
@@ -121,6 +126,48 @@ export async function putChannelKeyRow(row: ChannelKeyRow): Promise<void> {
     row.saltB64,
     row.verifierB64,
   );
+}
+
+/** Last successfully decoded page, so the gallery opens offline. */
+export async function saveTimelineCache(
+  channelId: string,
+  items: readonly unknown[],
+): Promise<void> {
+  const db = await open();
+  await db.runAsync(
+    `INSERT INTO timeline_cache (channelId, payload, updatedAt) VALUES (?, ?, ?)
+     ON CONFLICT(channelId) DO UPDATE SET payload = excluded.payload, updatedAt = excluded.updatedAt`,
+    channelId,
+    JSON.stringify(items),
+    Date.now(),
+  );
+}
+
+export async function loadTimelineCache<T>(channelId: string): Promise<T[]> {
+  const db = await open();
+  const row = await db.getFirstAsync<{ payload: string }>(
+    'SELECT payload FROM timeline_cache WHERE channelId = ?',
+    channelId,
+  );
+  if (!row) return [];
+  try {
+    const parsed: unknown = JSON.parse(row.payload);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Wipes every local table. Telegram channels are untouched. */
+export async function resetAllData(): Promise<void> {
+  const db = await open();
+  await db.execAsync(`
+    DELETE FROM settings;
+    DELETE FROM whatsapp_files;
+    DELETE FROM channel_keys;
+    DELETE FROM whatsapp_backups;
+    DELETE FROM timeline_cache;
+  `);
 }
 
 export async function listWhatsAppFiles(channelId: string): Promise<WhatsAppFileRow[]> {

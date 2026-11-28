@@ -1,7 +1,8 @@
 /**
  * Photos tab: the channel timeline, decrypted on the phone, with upload.
- * Mirrors the web gallery: search, kind filters, multi-select with bulk
- * download/delete, pull to refresh, and the channel passphrase banner.
+ * Mirrors the web gallery: month/day sections with a justified grid, search,
+ * kind and date filters, multi-select with bulk download/delete, encrypted or
+ * direct uploads, pull to refresh, and the channel passphrase banner.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import {
@@ -21,6 +22,7 @@ import { useVault } from '../../state/VaultProvider';
 import { useChannelVaults } from '../../hooks/useChannelVaults';
 import { usePhotoTimeline } from '../../hooks/usePhotoTimeline';
 import { ChannelVaultBanner } from '../../components/ChannelVaultBanner';
+import { DateFilter } from '../../components/DateFilter';
 import { deleteMediaItems } from '../../lib/media/deletion';
 import {
   loadOriginalFile,
@@ -28,6 +30,7 @@ import {
   saveFileToDocuments,
 } from '../../lib/media/files';
 import { pickMedia, uploadAssets, type UploadProgress } from '../../lib/media/upload';
+import { buildRows, groupTimeline, GALLERY_GAP, type GalleryRow } from '../../lib/media/grouping';
 import type { MediaItem } from '../../lib/media/types';
 import { MediaViewer } from '../../components/MediaViewer';
 import { Button, Chip, Notice, ProgressBar, Screen } from '../../ui';
@@ -55,12 +58,16 @@ const describe = (failure: unknown): string =>
 
 function MediaTile({
   item,
+  width,
+  height,
   selected,
   selecting,
   onPress,
   onLongPress,
 }: {
   item: MediaItem;
+  width: number;
+  height: number;
   selected: boolean;
   selecting: boolean;
   onPress: () => void;
@@ -86,7 +93,7 @@ function MediaTile({
 
   return (
     <Pressable
-      style={styles.tile}
+      style={[styles.tile, { width, height }]}
       delayLongPress={450}
       onPressIn={() => {
         longPressed.current = false;
@@ -144,7 +151,13 @@ function MediaTile({
 }
 
 export default function PhotosScreen(): JSX.Element {
-  const { selectedChannels, channel, account } = useVault();
+  const {
+    selectedChannels,
+    channel,
+    account,
+    encryptUploads,
+    setEncryptUploads,
+  } = useVault();
   const { palette } = useTheme();
   const styles = useStyles(createStyles);
 
@@ -160,12 +173,16 @@ export default function PhotosScreen(): JSX.Element {
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [viewerId, setViewerId] = useState<string | null>(null);
   const [uploading, setUploading] = useState<UploadProgress | null>(null);
+  const [listWidth, setListWidth] = useState(0);
+  const uploadAbort = useRef<AbortController | null>(null);
 
   const selecting = selectedIds.size > 0;
   const items = timeline.items;
@@ -178,29 +195,41 @@ export default function PhotosScreen(): JSX.Element {
 
   useEffect(() => {
     setSelectedIds(new Set());
-    setViewerIndex(null);
+    setViewerId(null);
     setNote(null);
     setLocalError(null);
   }, [channelKey]);
 
+  const dateFilterActive = Boolean(dateFrom || dateTo);
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
+    const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
+    const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
     return items.filter((item) => {
       if (filter !== 'all' && item.kind !== filter) return false;
+      if (fromMs !== null && Number.isFinite(fromMs) && item.takenAt < fromMs) return false;
+      if (toMs !== null && Number.isFinite(toMs) && item.takenAt > toMs) return false;
       if (!needle) return true;
       return `${item.fileName} ${item.caption ?? ''} ${item.channelTitle}`
         .toLowerCase()
         .includes(needle);
     });
-  }, [filter, items, query]);
+  }, [dateFrom, dateTo, filter, items, query]);
+
+  const rows = useMemo<GalleryRow[]>(
+    () => buildRows(groupTimeline(visible), Math.max(1, listWidth - space(8))),
+    [listWidth, visible],
+  );
+
+  const viewerIndex = useMemo(
+    () => (viewerId ? visible.findIndex((item) => item.id === viewerId) : -1),
+    [viewerId, visible],
+  );
 
   useEffect(() => {
-    setViewerIndex((current) => {
-      if (current === null) return null;
-      if (visible.length === 0) return null;
-      return Math.min(current, visible.length - 1);
-    });
-  }, [visible.length]);
+    if (viewerId && viewerIndex === -1) setViewerId(null);
+  }, [viewerId, viewerIndex]);
 
   const counts = useMemo(
     () => ({
@@ -327,12 +356,26 @@ export default function PhotosScreen(): JSX.Element {
     try {
       const assets = await pickMedia();
       if (assets.length === 0) return;
+      const controller = new AbortController();
+      uploadAbort.current = controller;
       setUploading({ total: assets.length, completed: 0, currentName: '', fraction: 0 });
-      const result = await uploadAssets(channel.id, assets, setUploading);
+      const result = await uploadAssets(channel.id, assets, {
+        encrypt: encryptUploads,
+        signal: controller.signal,
+        onProgress: setUploading,
+      });
+      uploadAbort.current = null;
       setUploading(null);
       if (result.uploaded > 0) {
-        setNote(`${result.uploaded} item${result.uploaded === 1 ? '' : 's'} uploaded and encrypted.`);
+        setNote(
+          `${result.uploaded} item${result.uploaded === 1 ? '' : 's'} uploaded ${
+            encryptUploads ? 'and encrypted' : 'as Telegram media'
+          }.`,
+        );
         await timeline.reload();
+      }
+      if (result.cancelled > 0) {
+        setNote(`Upload cancelled. ${result.uploaded} finished, ${result.cancelled} skipped.`);
       }
       if (result.failed.length > 0) {
         setLocalError(
@@ -340,11 +383,18 @@ export default function PhotosScreen(): JSX.Element {
         );
       }
     } catch (failure) {
+      uploadAbort.current = null;
       setUploading(null);
       setLocalError(describe(failure));
     }
   };
 
+  const cancelUpload = (): void => {
+    uploadAbort.current?.abort();
+    uploadAbort.current = null;
+  };
+
+  const filtering = Boolean(query.trim() || filter !== 'all' || dateFilterActive);
   const error = localError ?? timeline.error;
   const title =
     selectedChannels.length === 1
@@ -353,7 +403,7 @@ export default function PhotosScreen(): JSX.Element {
         ? `${selectedChannels.length} channels`
         : 'Photos';
   const subtitle = [
-    `${visible.length} item${visible.length === 1 ? '' : 's'}`,
+    `${visible.length} item${visible.length === 1 ? '' : 's'}${filtering ? ' matching your filters' : ''}`,
     timeline.skipped > 0 ? `${timeline.skipped} locked` : null,
     account ? `signed in as ${account.displayName}` : null,
   ]
@@ -363,12 +413,14 @@ export default function PhotosScreen(): JSX.Element {
   return (
     <Screen style={styles.screen}>
       <FlatList
-        data={visible}
-        keyExtractor={(item) => item.id}
-        numColumns={3}
-        columnWrapperStyle={styles.column}
+        data={rows}
+        keyExtractor={(row) => row.key}
         contentContainerStyle={styles.list}
         extraData={selectedIds}
+        onLayout={(event) => setListWidth(event.nativeEvent.layout.width)}
+        initialNumToRender={10}
+        maxToRenderPerBatch={8}
+        windowSize={9}
         refreshControl={
           <RefreshControl
             refreshing={timeline.loading}
@@ -419,14 +471,20 @@ export default function PhotosScreen(): JSX.Element {
             </View>
 
             {uploading ? (
-              <ProgressBar
-                fraction={
-                  uploading.total > 0
-                    ? (uploading.completed + uploading.fraction) / uploading.total
-                    : 0
-                }
-                label={`Uploading ${Math.min(uploading.completed + 1, uploading.total)}/${uploading.total} · ${uploading.currentName}`}
-              />
+              <View style={styles.uploadBox}>
+                <ProgressBar
+                  fraction={
+                    uploading.total > 0
+                      ? (uploading.completed + uploading.fraction) / uploading.total
+                      : 0
+                  }
+                  label={`${encryptUploads ? 'Encrypting and uploading' : 'Uploading'} ${Math.min(
+                    uploading.completed + 1,
+                    uploading.total,
+                  )}/${uploading.total} · ${uploading.currentName}`}
+                />
+                <Button label="Cancel" variant="secondary" small onPress={cancelUpload} />
+              </View>
             ) : null}
 
             {error ? <Notice tone="error">{error}</Notice> : null}
@@ -461,6 +519,35 @@ export default function PhotosScreen(): JSX.Element {
                 active={filter === 'file'}
                 onPress={() => setFilter('file')}
               />
+              <DateFilter
+                from={dateFrom}
+                to={dateTo}
+                onChange={(from, to) => {
+                  setDateFrom(from);
+                  setDateTo(to);
+                  clearSelection();
+                }}
+              />
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityState={{ checked: encryptUploads }}
+                onPress={() => setEncryptUploads(!encryptUploads)}
+                style={[styles.encryptChip, encryptUploads && styles.encryptChipOn]}
+              >
+                <Feather
+                  name={encryptUploads ? 'lock' : 'unlock'}
+                  size={12}
+                  color={encryptUploads ? palette.success : palette.muted}
+                />
+                <Text
+                  style={[
+                    styles.encryptText,
+                    encryptUploads && { color: palette.success },
+                  ]}
+                >
+                  {encryptUploads ? 'Encrypted uploads' : 'Direct uploads'}
+                </Text>
+              </Pressable>
               {visible.length > 0 && selectedIds.size < MAX_SELECTED_FILES ? (
                 <Pressable accessibilityLabel="Select all" onPress={selectAll} style={styles.selectAll}>
                   <Feather name="list" size={14} color={palette.muted} />
@@ -469,18 +556,52 @@ export default function PhotosScreen(): JSX.Element {
             </View>
           </View>
         }
-        renderItem={({ item, index }) => (
-          <MediaTile
-            item={item}
-            selected={selectedIds.has(item.id)}
-            selecting={selecting}
-            onPress={() => {
-              if (selecting) toggleSelected(item);
-              else setViewerIndex(index);
-            }}
-            onLongPress={() => startSelection(item)}
-          />
-        )}
+        renderItem={({ item: row }) => {
+          if (row.kind === 'month') {
+            return (
+              <View style={styles.monthRow}>
+                <Text style={styles.monthLabel}>{row.label}</Text>
+                <Text style={styles.monthCount}>
+                  {row.count} {row.count === 1 ? 'item' : 'items'}
+                </Text>
+              </View>
+            );
+          }
+          if (row.kind === 'day') {
+            return (
+              <View style={styles.dayRow}>
+                <Text style={styles.dayLabel}>{row.label}</Text>
+              </View>
+            );
+          }
+          return (
+            <View style={[styles.tileRow, { height: row.height }]}>
+              {row.boxes.map((box, boxIndex) => (
+                <View
+                  key={box.item.id}
+                  style={{
+                    width: box.width,
+                    height: row.height,
+                    marginRight: boxIndex === row.boxes.length - 1 ? 0 : GALLERY_GAP,
+                  }}
+                >
+                  <MediaTile
+                    item={box.item}
+                    width={box.width}
+                    height={row.height}
+                    selected={selectedIds.has(box.item.id)}
+                    selecting={selecting}
+                    onPress={() => {
+                      if (selecting) toggleSelected(box.item);
+                      else setViewerId(box.item.id);
+                    }}
+                    onLongPress={() => startSelection(box.item)}
+                  />
+                </View>
+              ))}
+            </View>
+          );
+        }}
         ListEmptyComponent={
           timeline.loading ? (
             <View style={styles.center}>
@@ -490,21 +611,31 @@ export default function PhotosScreen(): JSX.Element {
           ) : (
             <View style={styles.center}>
               <Feather
-                name={!enabled ? 'folder' : query ? 'search' : 'image'}
+                name={!enabled ? 'folder' : filtering ? 'search' : 'image'}
                 size={24}
                 color={palette.muted}
               />
               <Text style={styles.empty}>
                 {!enabled
                   ? 'Choose your photo channels in Settings to see them here.'
-                  : query
-                    ? 'No item matches that search.'
+                  : filtering
+                    ? 'No item matches your search and date filters.'
                     : timeline.skipped > 0
                       ? 'These items are sealed with a channel passphrase. Unlock the channel above.'
                       : 'This library is empty. Upload a photo, or add it on the web app.'}
               </Text>
-              {query ? (
-                <Button label="Clear search" variant="secondary" small onPress={() => setQuery('')} />
+              {filtering ? (
+                <Button
+                  label="Clear filters"
+                  variant="secondary"
+                  small
+                  onPress={() => {
+                    setQuery('');
+                    setFilter('all');
+                    setDateFrom('');
+                    setDateTo('');
+                  }}
+                />
               ) : null}
             </View>
           )
@@ -546,12 +677,12 @@ export default function PhotosScreen(): JSX.Element {
         </View>
       ) : null}
 
-      {viewerIndex !== null ? (
+      {viewerId !== null && viewerIndex >= 0 ? (
         <MediaViewer
           items={visible}
           index={viewerIndex}
-          onIndexChange={setViewerIndex}
-          onClose={() => setViewerIndex(null)}
+          onIndexChange={(next) => setViewerId(visible[next]?.id ?? null)}
+          onClose={() => setViewerId(null)}
           onDelete={(item) => removeItems([item])}
         />
       ) : null}
@@ -563,7 +694,7 @@ const createStyles = (colors: Palette) =>
   StyleSheet.create({
     screen: { padding: 0 },
     list: { padding: space(4), paddingBottom: space(24) },
-    header: { gap: space(3), marginBottom: space(3) },
+    header: { gap: space(3), marginBottom: space(2) },
     titleRow: { flexDirection: 'row', alignItems: 'center', gap: space(3) },
     headerText: { flex: 1, gap: 2 },
     title: { fontSize: 22, fontWeight: '600', color: colors.ink },
@@ -579,6 +710,7 @@ const createStyles = (colors: Palette) =>
     },
     searchInput: { flex: 1, fontSize: 14, color: colors.ink, paddingVertical: space(2) },
     filters: { flexDirection: 'row', flexWrap: 'wrap', gap: space(2), alignItems: 'center' },
+    uploadBox: { flexDirection: 'row', alignItems: 'center', gap: space(3) },
     selectAll: {
       width: 34,
       height: 34,
@@ -587,14 +719,41 @@ const createStyles = (colors: Palette) =>
       justifyContent: 'center',
       backgroundColor: colors.surface,
     },
-    column: { gap: space(2) },
+    encryptChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: space(1.5),
+      paddingHorizontal: space(3),
+      paddingVertical: space(2),
+      borderRadius: radius.pill,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      backgroundColor: colors.elevated,
+    },
+    encryptChipOn: { borderColor: colors.success, backgroundColor: colors.successSoft },
+    encryptText: { fontSize: 11, fontWeight: '500', color: colors.muted },
+    monthRow: {
+      flexDirection: 'row',
+      alignItems: 'baseline',
+      gap: space(3),
+      paddingTop: space(4),
+      paddingBottom: space(1),
+    },
+    monthLabel: { fontSize: 17, fontWeight: '600', color: colors.ink },
+    monthCount: { fontSize: 12, color: colors.muted },
+    dayRow: { paddingVertical: space(1.5) },
+    dayLabel: {
+      fontSize: 11,
+      fontWeight: '600',
+      color: colors.muted,
+      textTransform: 'uppercase',
+      letterSpacing: 0.6,
+    },
+    tileRow: { flexDirection: 'row', alignItems: 'flex-start' },
     tile: {
-      flex: 1,
-      aspectRatio: 1,
       borderRadius: radius.sm,
       overflow: 'hidden',
       backgroundColor: colors.surface,
-      marginBottom: space(2),
     },
     tileImage: { width: '100%', height: '100%' },
     tileFallback: { flex: 1, alignItems: 'center', justifyContent: 'center' },

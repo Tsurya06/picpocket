@@ -7,7 +7,8 @@
  * for this session from the gallery banner.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getChannelKeyRow, getJsonSetting, putChannelKeyRow } from '../lib/db';
+import { getChannelKeyRow, getJsonSetting, putChannelKeyRow, setJsonSetting } from '../lib/db';
+import type { PassphraseWrap, VaultRecovery } from '../lib/crypto/recovery';
 import { vault } from '../lib/crypto/vault';
 import { telegramService } from '../lib/telegram/service';
 
@@ -29,6 +30,8 @@ export interface ChannelVaultApi {
 interface VaultProfile {
   readonly saltB64: string;
   readonly verifierB64: string;
+  readonly recovery?: VaultRecovery;
+  readonly passphraseWrap?: PassphraseWrap;
 }
 
 const describe = (failure: unknown): string =>
@@ -115,6 +118,22 @@ export function useChannelVaults(options: {
             if (await vault.syncChannelHeader(channelId, candidate.header.saltB64, candidate.header.verifierB64)) {
               if (!alive()) return;
               await putChannelKeyRow({ channelId, ...candidate.header });
+
+              // A matching published header can carry a recovery key and a
+              // passphrase wrapper this phone has not saved yet (reinstall or
+              // passphrase reset on another device).
+              const recovery = candidate.header.recovery as VaultRecovery | undefined;
+              const passphraseWrap = candidate.header.passphraseWrap as
+                | PassphraseWrap
+                | undefined;
+              if ((recovery || passphraseWrap) && profile.saltB64 === candidate.header.saltB64) {
+                await setJsonSetting('vaultProfile', {
+                  ...profile,
+                  ...(profile.recovery || !recovery ? {} : { recovery }),
+                  ...(profile.passphraseWrap || !passphraseWrap ? {} : { passphraseWrap }),
+                });
+              }
+
               if (!readyRef.current.has(channelId)) {
                 readyRef.current.add(channelId);
                 opened += 1;
@@ -134,6 +153,8 @@ export function useChannelVaults(options: {
                 v: 1,
                 saltB64: profile.saltB64,
                 verifierB64: profile.verifierB64,
+                ...(profile.recovery ? { recovery: profile.recovery } : {}),
+                ...(profile.passphraseWrap ? { passphraseWrap: profile.passphraseWrap } : {}),
               });
             } catch {
               // Read-only channel: the primary key is still the fallback.

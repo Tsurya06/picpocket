@@ -1,5 +1,5 @@
 import { useEffect, useState, type JSX } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Feather from '@expo/vector-icons/Feather';
 import { useVault } from '../../state/VaultProvider';
 import { ChannelPickerModal } from '../../components/ChannelPickerModal';
@@ -15,7 +15,18 @@ const formatBytes = (bytes: number): string => {
 };
 
 export default function SettingsScreen(): JSX.Element {
-  const { account, channel, selectedChannels, lock, signOut, error } = useVault();
+  const {
+    account,
+    channel,
+    selectedChannels,
+    lock,
+    signOut,
+    error,
+    hasRecovery,
+    encryptUploads,
+    setEncryptUploads,
+    resetLocalData,
+  } = useVault();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cache, setCache] = useState<{ entries: number; bytes: number } | null>(null);
   const [clearing, setClearing] = useState(false);
@@ -79,6 +90,22 @@ export default function SettingsScreen(): JSX.Element {
           />
         </Card>
 
+        <Card
+          title="Uploads"
+          subtitle="Encrypted uploads use the PicPocket vault format on the web and here. Direct uploads post normal Telegram media."
+        >
+          <Toggle
+            label="Encrypt uploads"
+            description={
+              encryptUploads
+                ? 'New files are sealed on this phone before they leave it.'
+                : 'New files are posted as normal Telegram photos and files.'
+            }
+            value={encryptUploads}
+            onValueChange={setEncryptUploads}
+          />
+        </Card>
+
         <Card title="Appearance">
           <Toggle
             label="Dark theme"
@@ -113,8 +140,37 @@ export default function SettingsScreen(): JSX.Element {
             Passphrase and vault salt never leave the phone. Telegram only ever receives encrypted
             bytes.
           </Text>
+          <Label>Recovery key</Label>
+          <Value>{hasRecovery ? 'Saved when this vault was created' : 'Not saved'}</Value>
+          <Text style={styles.muted}>
+            {hasRecovery
+              ? 'Forgot the passphrase? The 24 words can reset it on the unlock screen without touching your photos.'
+              : 'This vault was made before recovery keys existed. Create a new vault to get one.'}
+          </Text>
           <Button label="Lock vault" variant="secondary" onPress={() => void lock()} />
           <Button label="Sign out of Telegram" variant="danger" onPress={() => void signOut()} />
+          <Button
+            label="Reset local data"
+            variant="danger"
+            onPress={() =>
+              Alert.alert(
+                'Reset this device?',
+                'This clears the vault, Telegram session, cached photos and every setting on this phone. Your Telegram channels and files stay untouched.',
+                [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Yes, reset',
+                    style: 'destructive',
+                    onPress: () => {
+                      void clearMediaCache()
+                        .catch(() => undefined)
+                        .then(() => resetLocalData());
+                    },
+                  },
+                ],
+              )
+            }
+          />
         </Card>
 
         <Card title="About">

@@ -25,6 +25,8 @@ import {
   StepBars,
 } from '../ui';
 import { CountryPicker } from '../components/CountryPicker';
+import { VaultRecoverySetupModal } from '../components/VaultRecoverySetupModal';
+import { ResetPassphraseModal } from '../components/ResetPassphraseModal';
 import { detectDefaultCountry, parseInternationalPhone, type Country } from '../lib/countries';
 import { radius, space, useStyles, useTheme, type Palette } from '../theme';
 
@@ -39,9 +41,15 @@ export function Onboarding(): React.JSX.Element {
     error,
     info,
     hasVault,
+    hasRecovery,
+    recoverySetup,
     qr,
     qrScanned,
     unlockVault,
+    confirmRecoverySetup,
+    cancelRecoverySetup,
+    resetPassphraseWithRecovery,
+    resetLocalData,
     sendLoginCode,
     submitLoginCode,
     submitLoginPassword,
@@ -58,6 +66,7 @@ export function Onboarding(): React.JSX.Element {
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [loginStep, setLoginStep] = useState<LoginStep>('phone');
+  const [resetOpen, setResetOpen] = useState(false);
   const [method, setMethod] = useState<LoginMethod>('phone');
   const [localError, setLocalError] = useState<string | null>(null);
   /** The same failure is stored in the provider and rethrown here; show it once. */
@@ -191,6 +200,25 @@ export function Onboarding(): React.JSX.Element {
                     label={`Deriving the key on this phone… ${Math.round(keyProgress * 100)}%`}
                   />
                 ) : null}
+
+                {hasVault ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setLocalError(null);
+                      setResetOpen(true);
+                    }}
+                    style={styles.forgot}
+                  >
+                    <Text style={styles.forgotText}>
+                      Forgot passphrase? Use your 24-word recovery key
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <Hint>
+                    You can also paste your 24-word recovery key instead of the passphrase.
+                  </Hint>
+                )}
               </View>
 
               <View style={styles.footCard}>
@@ -418,6 +446,31 @@ export function Onboarding(): React.JSX.Element {
           ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
+
+      <VaultRecoverySetupModal
+        visible={recoverySetup !== null}
+        words={recoverySetup?.words ?? ''}
+        busy={busy}
+        error={error}
+        onCancel={() => void cancelRecoverySetup()}
+        onConfirm={() => {
+          setLocalError(null);
+          void run(confirmRecoverySetup);
+        }}
+      />
+
+      <ResetPassphraseModal
+        visible={resetOpen}
+        hasRecovery={hasRecovery}
+        busy={busy}
+        error={error}
+        onClose={() => setResetOpen(false)}
+        onReset={(words, next) => resetPassphraseWithRecovery(words, next)}
+        onStartOver={() => {
+          setResetOpen(false);
+          void run(resetLocalData);
+        }}
+      />
     </SafeAreaView>
   );
 }
@@ -515,4 +568,6 @@ const createStyles = (colors: Palette) =>
       textAlign: 'center',
       marginTop: space(6),
     },
+    forgot: { paddingVertical: space(2), alignItems: 'center' },
+    forgotText: { fontSize: 12, fontWeight: '600', color: colors.accent },
   });

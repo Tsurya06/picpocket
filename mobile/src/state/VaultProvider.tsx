@@ -12,10 +12,16 @@ import {
   getJsonSetting,
   getSetting,
   removeSetting,
+  resetAllData as resetLocalDatabase,
   setJsonSetting,
   setSetting,
 } from '../lib/db';
 import { vault } from '../lib/crypto/vault';
+import {
+  looksLikeRecoveryWords,
+  type PassphraseWrap,
+  type VaultRecovery,
+} from '../lib/crypto/recovery';
 import { Pbkdf2WebViewBridge } from '../lib/crypto/pbkdf2WebView';
 import { bytesToUtf8, fromBase64, toBase64, utf8ToBytes } from '../lib/encoding';
 import {
@@ -37,6 +43,10 @@ export type Stage = 'loading' | 'unlock' | 'login' | 'ready';
 interface VaultProfile {
   readonly saltB64: string;
   readonly verifierB64: string;
+  /** Optional 24-word recovery wrapper for the passphrase. */
+  readonly recovery?: VaultRecovery;
+  /** Present after the passphrase is reset with the recovery key. */
+  readonly passphraseWrap?: PassphraseWrap;
 }
 
 interface ChannelChoice {
@@ -57,6 +67,10 @@ interface VaultContextValue {
   readonly error: string | null;
   readonly info: string | null;
   readonly hasVault: boolean;
+  readonly hasRecovery: boolean;
+  /** Words shown once, right after a vault is created. */
+  readonly recoverySetup: { readonly words: string; readonly recovery: VaultRecovery } | null;
+  readonly encryptUploads: boolean;
   readonly account: TelegramAccount | null;
   readonly channels: readonly ChannelSummary[];
   /** Every chat in the gallery, in the order the user picked them. */
@@ -73,6 +87,11 @@ interface VaultContextValue {
   startQrLogin: () => Promise<void>;
   cancelQrLogin: () => void;
   unlockVault: (passphrase: string, mode: 'create' | 'unlock') => Promise<void>;
+  confirmRecoverySetup: () => Promise<void>;
+  cancelRecoverySetup: () => Promise<void>;
+  resetPassphraseWithRecovery: (words: string, passphrase: string) => Promise<boolean>;
+  setEncryptUploads: (value: boolean) => void;
+  resetLocalData: () => Promise<void>;
   sendLoginCode: (phone: string) => Promise<{ authorized: boolean }>;
   submitLoginCode: (code: string) => Promise<{ passwordNeeded: boolean }>;
   submitLoginPassword: (password: string) => Promise<void>;
@@ -112,6 +131,12 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [hasVault, setHasVault] = useState(false);
+  const [hasRecovery, setHasRecovery] = useState(false);
+  const [recoverySetup, setRecoverySetup] = useState<{
+    readonly words: string;
+    readonly recovery: VaultRecovery;
+  } | null>(null);
+  const [encryptUploads, setEncryptUploadsState] = useState(true);
   const [account, setAccount] = useState<TelegramAccount | null>(null);
   const [channels, setChannels] = useState<readonly ChannelSummary[]>([]);
   const [selectedChannels, setSelectedChannels] = useState<ChannelChoice[]>([]);
@@ -127,6 +152,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const qrAbort = useRef<AbortController | null>(null);
   /** Session from a fresh Telegram login, waiting for a passphrase to seal it. */
   const pendingSession = useRef<string | null>(null);
+  /** Vault derived but not saved until the recovery words are acknowledged. */
+  const pendingProfile = useRef<VaultProfile | null>(null);
 
   // Bundled with the app, so signing in is just "phone number → code".
   const readCredentials = useCallback(async (): Promise<TelegramCredentials> => appCredentials, []);
@@ -175,6 +202,10 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     const credentials = await readCredentials();
     const profile = await readOr(() => getJsonSetting<VaultProfile>('vaultProfile'), null);
     setHasVault(profile !== null);
+    setHasRecovery(Boolean(profile?.recovery));
+    setEncryptUploadsState(
+      (await readOr(() => getSetting('encryptUploads'), '1')) !== '0',
+    );
     setMediaState(
       normalizeMediaSelection(await readOr(() => getJsonSetting('media'), null)),
     );
@@ -252,28 +283,31 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
 
         if (mode === 'create') {
           const result = await vault.unlock(passphrase, { onProgress });
-          const profile: VaultProfile = result;
-          await setJsonSetting('vaultProfile', profile);
-          setHasVault(true);
-          const pending = pendingSession.current;
-          if (pending) {
-            pendingSession.current = null;
-            await setSetting('session', toBase64(vault.encryptBytes(utf8ToBytes(pending))));
-            await enterVault();
-            return;
-          }
-          const connected = await connectStoredSession(credentials);
-          if (!connected) setStage('login');
+          // The words are shown before the vault is written, exactly like the
+          // web app's "save your recovery key" step.
+          const { words, recovery } = await vault.createRecovery(result.saltB64);
+          pendingProfile.current = { ...result, recovery };
+          setRecoverySetup({ words, recovery });
           return;
         }
 
         const profile = await getJsonSetting<VaultProfile>('vaultProfile');
         if (!profile) throw new Error('No vault exists on this phone. Create one first.');
-        await vault.unlock(passphrase, {
-          saltB64: profile.saltB64,
-          verifierB64: profile.verifierB64,
-          onProgress,
-        });
+        if (profile.recovery && looksLikeRecoveryWords(passphrase)) {
+          await vault.unlockWithRecovery(
+            passphrase,
+            profile.recovery,
+            profile.saltB64,
+            profile.verifierB64,
+          );
+        } else {
+          await vault.unlock(passphrase, {
+            saltB64: profile.saltB64,
+            verifierB64: profile.verifierB64,
+            ...(profile.passphraseWrap ? { passphraseWrap: profile.passphraseWrap } : {}),
+            onProgress,
+          });
+        }
         const connected = await connectStoredSession(credentials);
         if (!connected) setStage('login');
       } catch (failure) {
@@ -286,6 +320,138 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     },
     [connectStoredSession, enterVault, readCredentials],
   );
+
+  /** Saves the new vault after the user confirms the recovery words. */
+  const confirmRecoverySetup = useCallback(async (): Promise<void> => {
+    const profile = pendingProfile.current;
+    if (!profile) throw new Error('Create the vault again to finish setup.');
+    setBusy(true);
+    setError(null);
+    try {
+      await setJsonSetting('vaultProfile', profile);
+      setHasVault(true);
+      setHasRecovery(true);
+      pendingProfile.current = null;
+      setRecoverySetup(null);
+
+      const pending = pendingSession.current;
+      if (pending) {
+        pendingSession.current = null;
+        await setSetting('session', toBase64(vault.encryptBytes(utf8ToBytes(pending))));
+        await enterVault();
+        return;
+      }
+      const credentials = await readCredentials();
+      const connected = await connectStoredSession(credentials);
+      if (!connected) setStage('login');
+    } catch (failure) {
+      setError(cipherErrorMessage(failure));
+      throw failure;
+    } finally {
+      setBusy(false);
+    }
+  }, [connectStoredSession, enterVault, readCredentials]);
+
+  /** Closing the recovery sheet cancels vault creation, like the web app. */
+  const cancelRecoverySetup = useCallback(async (): Promise<void> => {
+    vault.lock();
+    pendingProfile.current = null;
+    setRecoverySetup(null);
+    setHasVault(false);
+    setHasRecovery(false);
+    setInfo('Vault setup was cancelled. Create a passphrase to try again.');
+    setStage('unlock');
+  }, []);
+
+  /** Forgot passphrase: recover the vault key, then seal a new passphrase. */
+  const resetPassphraseWithRecovery = useCallback(
+    async (words: string, passphrase: string): Promise<boolean> => {
+      setBusy(true);
+      setError(null);
+      try {
+        const profile = await getJsonSetting<VaultProfile>('vaultProfile');
+        if (!profile?.recovery) {
+          throw new Error('This vault has no recovery key saved.');
+        }
+        await vault.unlockWithRecovery(
+          words,
+          profile.recovery,
+          profile.saltB64,
+          profile.verifierB64,
+        );
+        const passphraseWrap = await vault.createPassphraseWrap(passphrase);
+        const next: VaultProfile = { ...profile, passphraseWrap };
+        await setJsonSetting('vaultProfile', next);
+        // Confirm the new passphrase opens the same key before reporting success.
+        await vault.unlock(passphrase, {
+          saltB64: next.saltB64,
+          verifierB64: next.verifierB64,
+          passphraseWrap,
+        });
+        setHasRecovery(true);
+
+        // Publish the new wrapper so another device can use the new passphrase.
+        if (telegramService.currentAccount) {
+          try {
+            for (const entry of selectedChannels) {
+              await telegramService.publishChannelHeader(entry.id, {
+                v: 1,
+                saltB64: next.saltB64,
+                verifierB64: next.verifierB64,
+                ...(next.recovery ? { recovery: next.recovery } : {}),
+                passphraseWrap,
+              });
+            }
+          } catch {
+            // Local reset already succeeded; the header sync can happen later.
+          }
+        }
+
+        // The recovered key still opens the saved Telegram session.
+        const credentials = await readCredentials();
+        const connected = await connectStoredSession(credentials);
+        setInfo(
+          connected
+            ? 'Passphrase reset. Your photos and channels are unchanged.'
+            : 'Passphrase reset. Unlock again with the new passphrase; your photos are unchanged.',
+        );
+        return true;
+      } catch (failure) {
+        setError(cipherErrorMessage(failure));
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [connectStoredSession, readCredentials, selectedChannels],
+  );
+
+  const setEncryptUploads = useCallback((value: boolean): void => {
+    setEncryptUploadsState(value);
+    void setSetting('encryptUploads', value ? '1' : '0');
+  }, []);
+
+  /** Reset local data: clears the vault, sessions, cache and settings. */
+  const resetLocalData = useCallback(async (): Promise<void> => {
+    vault.lock();
+    telegramService.dispose();
+    pendingSession.current = null;
+    pendingProfile.current = null;
+    await resetLocalDatabase();
+    setAccount(null);
+    setChannels([]);
+    setSelectedChannels([]);
+    setHasVault(false);
+    setHasRecovery(false);
+    setRecoverySetup(null);
+    setFolder(null);
+    setMediaState(NO_MEDIA_SELECTION);
+    setAutoSyncState(false);
+    setLastSyncAt(null);
+    setError(null);
+    setInfo(null);
+    setStage('login');
+  }, []);
 
   const finishLogin = useCallback(async (): Promise<void> => {
     // Save the session before touching channels, so a slow or forbidden
@@ -521,6 +687,9 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       error,
       info,
       hasVault,
+      hasRecovery,
+      recoverySetup,
+      encryptUploads,
       account,
       channels,
       selectedChannels,
@@ -535,6 +704,11 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       startQrLogin,
       cancelQrLogin,
       unlockVault,
+      confirmRecoverySetup,
+      cancelRecoverySetup,
+      resetPassphraseWithRecovery,
+      setEncryptUploads,
+      resetLocalData,
       sendLoginCode,
       submitLoginCode,
       submitLoginPassword,
@@ -557,6 +731,9 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       error,
       info,
       hasVault,
+      hasRecovery,
+      recoverySetup,
+      encryptUploads,
       account,
       channels,
       selectedChannels,
@@ -571,6 +748,11 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       startQrLogin,
       cancelQrLogin,
       unlockVault,
+      confirmRecoverySetup,
+      cancelRecoverySetup,
+      resetPassphraseWithRecovery,
+      setEncryptUploads,
+      resetLocalData,
       sendLoginCode,
       submitLoginCode,
       submitLoginPassword,
