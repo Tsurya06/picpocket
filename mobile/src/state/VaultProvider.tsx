@@ -22,6 +22,7 @@ import {
   type TelegramAccount,
   type TelegramCredentials,
 } from '../lib/telegram/service';
+import { appCredentials } from '../lib/telegram/appCredentials';
 import {
   normalizeMediaSelection,
   NO_MEDIA_SELECTION,
@@ -29,7 +30,7 @@ import {
 } from '../lib/whatsapp/types';
 import { DEFAULT_SYNC_TIME, normalizeSyncTime } from '../lib/schedule';
 
-export type Stage = 'loading' | 'credentials' | 'unlock' | 'login' | 'ready';
+export type Stage = 'loading' | 'unlock' | 'login' | 'ready';
 
 interface VaultProfile {
   readonly saltB64: string;
@@ -60,7 +61,6 @@ interface VaultContextValue {
   readonly autoSync: boolean;
   readonly scheduleTime: string;
   readonly lastSyncAt: number | null;
-  saveCredentials: (apiId: number, apiHash: string) => Promise<void>;
   unlockVault: (passphrase: string, mode: 'create' | 'unlock') => Promise<void>;
   sendLoginCode: (phone: string) => Promise<{ authorized: boolean }>;
   submitLoginCode: (code: string) => Promise<{ passwordNeeded: boolean }>;
@@ -108,10 +108,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const [scheduleTime, setScheduleTimeState] = useState(DEFAULT_SYNC_TIME);
   const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
 
-  const readCredentials = useCallback(
-    () => getJsonSetting<TelegramCredentials>('creds'),
-    [],
-  );
+  // Bundled with the app, so signing in is just "phone number → code".
+  const readCredentials = useCallback(async (): Promise<TelegramCredentials> => appCredentials, []);
 
   const ensureVaultHeader = useCallback(async (channelId: string): Promise<void> => {
     const profile = await getJsonSetting<VaultProfile>('vaultProfile');
@@ -188,36 +186,17 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     setLastSyncAt(sync ? Number(sync) : null);
     setFolder(await readOr(() => getJsonSetting<FolderChoice>('folder'), null));
 
-    if (!credentials) {
-      setStage('credentials');
-      return;
-    }
     setStage('unlock');
-  }, [readCredentials]);
+  }, []);
 
   useEffect(() => {
     void boot().catch(async (failure: unknown) => {
       setError(cipherErrorMessage(failure));
-      // Only ask for api_id/api_hash when they really are not on this phone.
-      // A failed settings read used to look like a fresh install.
-      try {
-        const credentials = await readCredentials();
-        setStage(credentials ? 'unlock' : 'credentials');
-      } catch {
-        setStage('credentials');
-      }
+      // Nothing to ask the user for: opening the vault is the next step even
+      // when a stored setting could not be read.
+      setStage('unlock');
     });
-  }, [boot, readCredentials]);
-
-  const saveCredentials = useCallback(async (apiId: number, apiHash: string): Promise<void> => {
-    if (!Number.isFinite(apiId) || apiId <= 0 || apiHash.trim().length < 10) {
-      throw new Error('Enter the api_id (numbers) and api_hash from my.telegram.org.');
-    }
-    await setJsonSetting('creds', { apiId, apiHash: apiHash.trim() });
-    const profile = await getJsonSetting<VaultProfile>('vaultProfile');
-    setHasVault(profile !== null);
-    setStage('unlock');
-  }, []);
+  }, [boot]);
 
   const connectStoredSession = useCallback(
     async (credentials: TelegramCredentials): Promise<boolean> => {
@@ -251,7 +230,6 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       setError(null);
       try {
         const credentials = await readCredentials();
-        if (!credentials) throw new Error('Telegram API credentials are missing.');
 
         if (mode === 'create') {
           const result = await vault.unlock(passphrase);
@@ -301,7 +279,6 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       setError(null);
       try {
         const credentials = await readCredentials();
-        if (!credentials) throw new Error('Telegram API credentials are missing.');
         const result = await telegramService.sendCode(credentials, phone.trim());
         if (result.authorized) await finishLogin();
         return result;
@@ -447,7 +424,6 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       autoSync,
       scheduleTime,
       lastSyncAt,
-      saveCredentials,
       unlockVault,
       sendLoginCode,
       submitLoginCode,
@@ -477,7 +453,6 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       autoSync,
       scheduleTime,
       lastSyncAt,
-      saveCredentials,
       unlockVault,
       sendLoginCode,
       submitLoginCode,

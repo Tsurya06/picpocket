@@ -23,15 +23,12 @@ export function Onboarding(): React.JSX.Element {
     error,
     info,
     hasVault,
-    saveCredentials,
     unlockVault,
     sendLoginCode,
     submitLoginCode,
     submitLoginPassword,
   } = useVault();
 
-  const [apiId, setApiId] = useState('');
-  const [apiHash, setApiHash] = useState('');
   const [passphrase, setPassphrase] = useState('');
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');
@@ -75,46 +72,9 @@ export function Onboarding(): React.JSX.Element {
           {error ? <Notice tone="error">{error}</Notice> : null}
           {localError ? <Notice tone="error">{localError}</Notice> : null}
 
-          {stage === 'credentials' ? (
-            <Card
-              title="1. Telegram app credentials"
-              subtitle="Create an app at my.telegram.org/apps and copy api_id and api_hash. You enter this only once — it stays saved on this phone, so this screen should not come back."
-            >
-              <Label>api_id</Label>
-              <TextInput
-                style={styles.input}
-                value={apiId}
-                onChangeText={setApiId}
-                keyboardType="number-pad"
-                placeholder="12345678"
-                placeholderTextColor={colors.muted}
-                autoCorrect={false}
-              />
-              <Label>api_hash</Label>
-              <TextInput
-                style={styles.input}
-                value={apiHash}
-                onChangeText={setApiHash}
-                placeholder="0123456789abcdef0123456789abcdef"
-                placeholderTextColor={colors.muted}
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-              <Button
-                label="Continue"
-                busy={busy}
-                onPress={() =>
-                  void run(async () => {
-                    await saveCredentials(Number(apiId.trim()), apiHash.trim());
-                  })
-                }
-              />
-            </Card>
-          ) : null}
-
           {stage === 'unlock' ? (
             <Card
-              title={hasVault ? '2. Unlock the vault' : '2. Create a vault passphrase'}
+              title={hasVault ? '1. Unlock the vault' : '1. Create a vault passphrase'}
               subtitle={
                 hasVault
                   ? 'Use the same passphrase you use on the web app so both read the same backups.'
@@ -145,7 +105,7 @@ export function Onboarding(): React.JSX.Element {
 
           {stage === 'login' ? (
             <Card
-              title="3. Sign in to Telegram"
+              title="2. Sign in to Telegram"
               subtitle="Your account is used only to read and write this vault's channels."
             >
               {loginStep === 'phone' ? (
