@@ -49,7 +49,7 @@ const WebView = NativeWebView as unknown as React.ForwardRefExoticComponent<
 const PAGE = `<!doctype html>
 <html>
 <head><meta charset="utf-8" /><meta name="viewport" content="width=device-width" /></head>
-<body>
+<body style="margin:0;background:transparent">
 <script>
 (function () {
   var post = function (payload) {
@@ -136,8 +136,21 @@ export async function deriveKeyWithWebCrypto(
   });
 }
 
+/**
+ * Kept off the visible screen: an Android WebView paints its own opaque white
+ * surface and ignores `opacity`, so a "hidden" 1x1 view used to show up as a
+ * white sheet over the lower half of the auth screen (and hid the button).
+ */
 const styles = StyleSheet.create({
-  hidden: { position: 'absolute', width: 1, height: 1, opacity: 0 },
+  hidden: {
+    position: 'absolute',
+    left: -120,
+    bottom: 0,
+    width: 1,
+    height: 1,
+    opacity: 0,
+    backgroundColor: 'transparent',
+  },
 });
 
 /** Must stay mounted while the app runs; it only computes keys on demand. */
@@ -189,7 +202,7 @@ export function Pbkdf2WebViewBridge(): React.JSX.Element {
       originWhitelist={['*']}
       javaScriptEnabled
       setSupportMultipleWindows={false}
-      androidLayerType="software"
+      androidLayerType="none"
       source={{ html: PAGE, baseUrl: 'https://picpocket.vault/' }}
       onMessage={handleMessage}
       onLoadEnd={() => {

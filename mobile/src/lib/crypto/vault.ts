@@ -95,9 +95,16 @@ class Vault {
     if (options.verifierB64) {
       const verifier = options.verifierB64;
       if (!verifier.startsWith(VERIFIER_PREFIX)) throw new Error('Invalid vault verifier.');
-      const plain = openGcm(key, fromBase64Url(verifier.slice(VERIFIER_PREFIX.length)));
+      // A wrong passphrase fails the GCM tag check; report it in plain words
+      // instead of the cipher library's "invalid tag" message.
+      let plain: Uint8Array;
+      try {
+        plain = openGcm(key, fromBase64Url(verifier.slice(VERIFIER_PREFIX.length)));
+      } catch {
+        throw new Error('That passphrase does not unlock this vault. Check it and try again.');
+      }
       if (new TextDecoder().decode(plain) !== VERIFIER_PLAINTEXT) {
-        throw new Error('That passphrase does not unlock this vault.');
+        throw new Error('That passphrase does not unlock this vault. Check it and try again.');
       }
       this.vaultKey = key;
       this.vaultPassphrase = passphrase;
@@ -140,7 +147,12 @@ class Vault {
     const salt = fromBase64Url(saltB64);
     if (salt.byteLength !== SALT_BYTES) throw new Error('That channel publishes an invalid salt.');
     const key = await deriveKey(passphrase, salt);
-    const plain = openGcm(key, fromBase64Url(verifierB64.slice(VERIFIER_PREFIX.length)));
+    let plain: Uint8Array;
+    try {
+      plain = openGcm(key, fromBase64Url(verifierB64.slice(VERIFIER_PREFIX.length)));
+    } catch {
+      throw new Error('That passphrase does not unlock this channel.');
+    }
     if (new TextDecoder().decode(plain) !== VERIFIER_PLAINTEXT) {
       throw new Error('That passphrase does not unlock this channel.');
     }

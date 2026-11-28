@@ -60,6 +60,8 @@ export function Onboarding(): React.JSX.Element {
   const [loginStep, setLoginStep] = useState<LoginStep>('phone');
   const [method, setMethod] = useState<LoginMethod>('phone');
   const [localError, setLocalError] = useState<string | null>(null);
+  /** The same failure is stored in the provider and rethrown here; show it once. */
+  const shownError = error ?? localError;
 
   const run = async (action: () => Promise<void>): Promise<void> => {
     setLocalError(null);
@@ -134,7 +136,7 @@ export function Onboarding(): React.JSX.Element {
 
           {stage === 'unlock' ? (
             <View>
-              <StepBars step={1} />
+              <StepBars step={hasVault ? 1 : 2} />
               <View style={styles.iconBadge}>
                 <Feather name="lock" size={22} color={palette.accent} />
               </View>
@@ -144,12 +146,11 @@ export function Onboarding(): React.JSX.Element {
               <Text style={styles.subtitle}>
                 {hasVault
                   ? 'Enter your vault passphrase to unlock this phone and your sealed Telegram session.'
-                  : 'Pick a passphrase that seals your Telegram session and encrypts every upload. Telegram login comes next.'}
+                  : 'Telegram is connected. Pick a passphrase that seals this session on the phone and encrypts every upload.'}
               </Text>
 
               {info ? <Notice tone="info">{info}</Notice> : null}
-              {error ? <Notice tone="error">{error}</Notice> : null}
-              {localError ? <Notice tone="error">{localError}</Notice> : null}
+              {shownError ? <Notice tone="error">{shownError}</Notice> : null}
 
               <View style={styles.form}>
                 <Label>Vault passphrase</Label>
@@ -206,7 +207,7 @@ export function Onboarding(): React.JSX.Element {
 
           {stage === 'login' ? (
             <View>
-              <StepBars step={2} />
+              <StepBars step={hasVault ? 2 : 1} />
               <View style={styles.iconBadge}>
                 <Feather
                   name={method === 'qr' ? 'maximize' : 'smartphone'}
@@ -224,8 +225,7 @@ export function Onboarding(): React.JSX.Element {
                   </Text>
 
                   {info ? <Notice tone="info">{info}</Notice> : null}
-                  {error ? <Notice tone="error">{error}</Notice> : null}
-                  {localError ? <Notice tone="error">{localError}</Notice> : null}
+                  {shownError ? <Notice tone="error">{shownError}</Notice> : null}
 
                   <View style={styles.form}>
                     <Segmented
@@ -355,8 +355,7 @@ export function Onboarding(): React.JSX.Element {
                     Telegram just sent a login code to {country.dial}
                     {phone.replace(/[^0-9]/g, '')}.
                   </Text>
-                  {error ? <Notice tone="error">{error}</Notice> : null}
-                  {localError ? <Notice tone="error">{localError}</Notice> : null}
+                  {shownError ? <Notice tone="error">{shownError}</Notice> : null}
                   <View style={styles.form}>
                     <Label>Login code</Label>
                     <TextInput
@@ -397,8 +396,7 @@ export function Onboarding(): React.JSX.Element {
                   <Text style={styles.subtitle}>
                     This account is protected by a cloud password.
                   </Text>
-                  {error ? <Notice tone="error">{error}</Notice> : null}
-                  {localError ? <Notice tone="error">{localError}</Notice> : null}
+                  {shownError ? <Notice tone="error">{shownError}</Notice> : null}
                   <View style={styles.form}>
                     <Label>Telegram password</Label>
                     {secretField(password, setPassword, 'Cloud password', true)}

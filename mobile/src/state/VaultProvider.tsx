@@ -119,6 +119,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const [qr, setQr] = useState<{ url: string; expiresAt: number } | null>(null);
   const [qrScanned, setQrScanned] = useState(false);
   const qrAbort = useRef<AbortController | null>(null);
+  /** Session from a fresh Telegram login, waiting for a passphrase to seal it. */
+  const pendingSession = useRef<string | null>(null);
 
   // Bundled with the app, so signing in is just "phone number → code".
   const readCredentials = useCallback(async (): Promise<TelegramCredentials> => appCredentials, []);
@@ -198,7 +200,10 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     setLastSyncAt(sync ? Number(sync) : null);
     setFolder(await readOr(() => getJsonSetting<FolderChoice>('folder'), null));
 
-    setStage('unlock');
+    // Web order: a brand new user signs in to Telegram first and only then
+    // picks the passphrase that seals that session. An existing vault still
+    // opens first.
+    setStage(profile ? 'unlock' : 'login');
   }, []);
 
   useEffect(() => {
@@ -236,6 +241,15 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     [loadChannels],
   );
 
+  const enterVault = useCallback(async (): Promise<void> => {
+    setStage('ready');
+    try {
+      await loadChannels(null);
+    } catch (failure) {
+      setInfo(`Signed in, but channels did not load: ${cipherErrorMessage(failure)}.`);
+    }
+  }, [loadChannels]);
+
   const unlockVault = useCallback(
     async (passphrase: string, mode: 'create' | 'unlock'): Promise<void> => {
       setBusy(true);
@@ -250,6 +264,13 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
           const profile: VaultProfile = result;
           await setJsonSetting('vaultProfile', profile);
           setHasVault(true);
+          const pending = pendingSession.current;
+          if (pending) {
+            pendingSession.current = null;
+            await setSetting('session', toBase64(vault.encryptBytes(utf8ToBytes(pending))));
+            await enterVault();
+            return;
+          }
           const connected = await connectStoredSession(credentials);
           if (!connected) setStage('login');
           return;
@@ -272,15 +293,21 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         setKeyProgress(null);
       }
     },
-    [connectStoredSession, readCredentials],
+    [connectStoredSession, enterVault, readCredentials],
   );
 
   const finishLogin = useCallback(async (): Promise<void> => {
     // Save the session before touching channels, so a slow or forbidden
     // channel can never lose a successful Telegram sign-in.
     const session = await telegramService.exportSession();
-    await setSetting('session', toBase64(vault.encryptBytes(utf8ToBytes(session))));
     setAccount(telegramService.currentAccount);
+    if (!vault.isUnlocked) {
+      // No key yet: hold the session in memory and ask for a passphrase next.
+      pendingSession.current = session;
+      setStage('unlock');
+      return;
+    }
+    await setSetting('session', toBase64(vault.encryptBytes(utf8ToBytes(session))));
     setStage('ready');
     try {
       await loadChannels(null);
