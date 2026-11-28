@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -10,13 +11,25 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import Feather from '@expo/vector-icons/Feather';
+import QRCode from 'react-native-qrcode-svg';
 import { useVault } from '../state/VaultProvider';
-import { Button, Card, Label, Notice } from '../ui';
+import {
+  Button,
+  Hint,
+  IconButton,
+  Label,
+  Notice,
+  ProgressBar,
+  Segmented,
+  StepBars,
+} from '../ui';
 import { CountryPicker } from '../components/CountryPicker';
 import { detectDefaultCountry, parseInternationalPhone, type Country } from '../lib/countries';
-import { colors, radius, space } from '../theme';
+import { radius, space, useStyles, useTheme, type Palette } from '../theme';
 
 type LoginStep = 'phone' | 'code' | 'password';
+type LoginMethod = 'phone' | 'qr';
 
 export function Onboarding(): React.JSX.Element {
   const {
@@ -26,18 +39,26 @@ export function Onboarding(): React.JSX.Element {
     error,
     info,
     hasVault,
+    qr,
+    qrScanned,
     unlockVault,
     sendLoginCode,
     submitLoginCode,
     submitLoginPassword,
+    startQrLogin,
+    cancelQrLogin,
   } = useVault();
+  const { mode, palette, toggle } = useTheme();
+  const styles = useStyles(createStyles);
 
   const [passphrase, setPassphrase] = useState('');
-  const [country, setCountry] = useState<Country>(detectDefaultCountry);
+  const [showSecret, setShowSecret] = useState(false);
   const [phone, setPhone] = useState('');
+  const [country, setCountry] = useState<Country>(detectDefaultCountry);
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [loginStep, setLoginStep] = useState<LoginStep>('phone');
+  const [method, setMethod] = useState<LoginMethod>('phone');
   const [localError, setLocalError] = useState<string | null>(null);
 
   const run = async (action: () => Promise<void>): Promise<void> => {
@@ -49,180 +70,353 @@ export function Onboarding(): React.JSX.Element {
     }
   };
 
+  const secretField = (
+    value: string,
+    onChange: (next: string) => void,
+    placeholder: string,
+    autoFocus = false,
+  ): React.JSX.Element => (
+    <View style={styles.secretRow}>
+      <TextInput
+        style={[styles.input, styles.secretInput]}
+        value={value}
+        onChangeText={onChange}
+        secureTextEntry={!showSecret}
+        placeholder={placeholder}
+        placeholderTextColor={palette.muted}
+        autoCapitalize="none"
+        autoCorrect={false}
+        autoFocus={autoFocus}
+      />
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={showSecret ? 'Hide text' : 'Show text'}
+        onPress={() => setShowSecret((current) => !current)}
+        style={styles.secretToggle}
+      >
+        <Feather name={showSecret ? 'eye-off' : 'eye'} size={17} color={palette.muted} />
+      </Pressable>
+    </View>
+  );
+
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView
         style={styles.flex}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        <View style={styles.topBar}>
           <View style={styles.brand}>
-            <Text style={styles.logo}>PicPocket</Text>
-            <Text style={styles.tagline}>
-              Private vault in your own Telegram channel — WhatsApp chats, photos, videos and PDFs.
-            </Text>
+            <View style={styles.brandBadge}>
+              <Feather name="folder" size={16} color={palette.accentInk} />
+            </View>
+            <Text style={styles.brandName}>PicPocket</Text>
           </View>
+          <IconButton
+            label={mode === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            onPress={toggle}
+          >
+            <Feather name={mode === 'dark' ? 'sun' : 'moon'} size={18} color={palette.muted} />
+          </IconButton>
+        </View>
 
+        <ScrollView
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
           {stage === 'loading' ? (
-            <Card>
-              <View style={styles.center}>
-                <ActivityIndicator color={colors.accent} />
-                <Text style={styles.help}>Opening the vault…</Text>
-              </View>
-            </Card>
+            <View style={styles.centerBlock}>
+              <ActivityIndicator color={palette.accent} />
+              <Text style={styles.centerText}>Opening your local vault…</Text>
+            </View>
           ) : null}
 
-          {info ? <Notice tone="info">{info}</Notice> : null}
-          {error ? <Notice tone="error">{error}</Notice> : null}
-          {localError ? <Notice tone="error">{localError}</Notice> : null}
-
           {stage === 'unlock' ? (
-            <Card
-              title={
-                hasVault
-                  ? '1. Unlock your vault (not a Telegram login)'
-                  : '1. Choose your vault passphrase (not a Telegram login)'
-              }
-              subtitle={
-                hasVault
-                  ? 'This passphrase is the key for the files already backed up. Use the same one as the web app. Telegram login comes next.'
-                  : 'You invent this passphrase yourself — at least 8 characters. It encrypts everything before it reaches Telegram and is never uploaded. Telegram login (phone number) comes next.'
-              }
-            >
-              <Label>Passphrase</Label>
-              <TextInput
-                style={styles.input}
-                value={passphrase}
-                onChangeText={setPassphrase}
-                secureTextEntry
-                placeholder="••••••••"
-                placeholderTextColor={colors.muted}
-              />
-              <Button
-                label={hasVault ? 'Unlock vault' : 'Create vault'}
-                busy={busy}
-                disabled={passphrase.length < 8}
-                onPress={() =>
-                  void run(async () => {
-                    await unlockVault(passphrase, hasVault ? 'unlock' : 'create');
-                  })
-                }
-              />
-              {busy ? (
-                <Text style={styles.help}>
-                  Building your encryption key on this phone — keep the app open.
-                  {keyProgress !== null ? ` ${Math.round(keyProgress * 100)}% done` : ''}
+            <View>
+              <StepBars step={1} />
+              <View style={styles.iconBadge}>
+                <Feather name="lock" size={22} color={palette.accent} />
+              </View>
+              <Text style={styles.title}>
+                {hasVault ? 'Welcome back' : 'Create your vault key'}
+              </Text>
+              <Text style={styles.subtitle}>
+                {hasVault
+                  ? 'Enter your vault passphrase to unlock this phone and your sealed Telegram session.'
+                  : 'Pick a passphrase that seals your Telegram session and encrypts every upload. Telegram login comes next.'}
+              </Text>
+
+              {info ? <Notice tone="info">{info}</Notice> : null}
+              {error ? <Notice tone="error">{error}</Notice> : null}
+              {localError ? <Notice tone="error">{localError}</Notice> : null}
+
+              <View style={styles.form}>
+                <Label>Vault passphrase</Label>
+                {secretField(
+                  passphrase,
+                  setPassphrase,
+                  hasVault ? 'Your passphrase' : 'At least 8 characters',
+                  true,
+                )}
+                <Button
+                  label={
+                    busy
+                      ? 'Deriving key…'
+                      : hasVault
+                        ? 'Unlock vault'
+                        : 'Create vault & continue'
+                  }
+                  icon={
+                    busy ? undefined : (
+                      <Feather
+                        name={hasVault ? 'key' : 'shield'}
+                        size={17}
+                        color={palette.accentInk}
+                      />
+                    )
+                  }
+                  busy={busy}
+                  disabled={passphrase.length < 8}
+                  onPress={() =>
+                    void run(async () => {
+                      await unlockVault(passphrase, hasVault ? 'unlock' : 'create');
+                    })
+                  }
+                />
+                {busy && keyProgress !== null ? (
+                  <ProgressBar
+                    fraction={keyProgress}
+                    label={`Deriving the key on this phone… ${Math.round(keyProgress * 100)}%`}
+                  />
+                ) : null}
+              </View>
+
+              <View style={styles.footCard}>
+                <Text style={styles.footTitle}>
+                  <Feather name="shield" size={13} color={palette.ink} /> Derivation happens on this
+                  device
                 </Text>
-              ) : null}
-            </Card>
+                <Text style={styles.footText}>
+                  PBKDF2-SHA-256 · 600,000 iterations · AES-256-GCM. The key never leaves the phone.
+                </Text>
+              </View>
+            </View>
           ) : null}
 
           {stage === 'login' ? (
-            <Card
-              title="Connect your Telegram"
-              subtitle="Sign in with your own account. There is no bot, no token, and no server in between."
-            >
+            <View>
+              <StepBars step={2} />
+              <View style={styles.iconBadge}>
+                <Feather
+                  name={method === 'qr' ? 'maximize' : 'smartphone'}
+                  size={22}
+                  color={palette.accent}
+                />
+              </View>
+
               {loginStep === 'phone' ? (
                 <>
-                  <Label>Phone number</Label>
-                  <View style={styles.phoneRow}>
-                    <CountryPicker value={country} onChange={setCountry} />
-                    <TextInput
-                      style={[styles.input, styles.phoneInput]}
-                      value={phone}
-                      onChangeText={(value) => {
-                        const parsed = parseInternationalPhone(value);
-                        if (parsed) {
-                          setCountry(parsed.country);
-                          setPhone(parsed.national);
-                        } else {
-                          setPhone(value);
-                        }
-                      }}
-                      keyboardType="phone-pad"
-                      placeholder="Mobile number"
-                      placeholderTextColor={colors.muted}
-                      autoComplete="tel"
-                    />
-                  </View>
-                  <Text style={styles.help}>
-                    Choose your country code and enter your mobile number.
+                  <Text style={styles.title}>Connect your Telegram</Text>
+                  <Text style={styles.subtitle}>
+                    Sign in with your own account. There is no bot, no token, and no server in
+                    between.
                   </Text>
-                  <Button
-                    label="Send login code"
-                    busy={busy}
-                    disabled={phone.trim().length < 4}
-                    onPress={() =>
-                      void run(async () => {
-                        const digits = phone.replace(/[^0-9]/g, '');
-                        const full = `${country.dial}${digits}`;
-                        if (digits.length < 4 || !/^\+[0-9]{7,16}$/.test(full)) {
-                          throw new Error('Enter a valid phone number with country code.');
-                        }
-                        const result = await sendLoginCode(full);
-                        if (!result.authorized) setLoginStep('code');
-                      })
-                    }
-                  />
+
+                  {info ? <Notice tone="info">{info}</Notice> : null}
+                  {error ? <Notice tone="error">{error}</Notice> : null}
+                  {localError ? <Notice tone="error">{localError}</Notice> : null}
+
+                  <View style={styles.form}>
+                    <Segmented
+                      value={method}
+                      onChange={(next) => {
+                        setMethod(next);
+                        setLocalError(null);
+                        if (next === 'qr') void run(startQrLogin);
+                        else cancelQrLogin();
+                      }}
+                      options={[
+                        {
+                          value: 'phone',
+                          label: 'Phone number',
+                          icon: <Feather name="smartphone" size={14} color={palette.muted} />,
+                        },
+                        {
+                          value: 'qr',
+                          label: 'QR code',
+                          icon: <Feather name="maximize" size={14} color={palette.muted} />,
+                        },
+                      ]}
+                    />
+
+                    {method === 'phone' ? (
+                      <>
+                        <Label>Phone number</Label>
+                        <View style={styles.phoneRow}>
+                          <CountryPicker
+                            value={country}
+                            onChange={(next) => {
+                              setCountry(next);
+                              setLocalError(null);
+                            }}
+                          />
+                          <TextInput
+                            style={[styles.input, styles.phoneInput]}
+                            value={phone}
+                            onChangeText={(value) => {
+                              const parsed = parseInternationalPhone(value);
+                              if (parsed) {
+                                setCountry(parsed.country);
+                                setPhone(parsed.national);
+                              } else {
+                                setPhone(value);
+                              }
+                            }}
+                            keyboardType="phone-pad"
+                            placeholder="Mobile number"
+                            placeholderTextColor={palette.muted}
+                            autoComplete="tel"
+                          />
+                        </View>
+                        <Hint>Choose your country code and enter your mobile number.</Hint>
+                        <Button
+                          label="Send login code"
+                          icon={
+                            <Feather name="arrow-right" size={17} color={palette.accentInk} />
+                          }
+                          busy={busy}
+                          disabled={phone.replace(/[^0-9]/g, '').length < 4}
+                          onPress={() =>
+                            void run(async () => {
+                              const digits = phone.replace(/[^0-9]/g, '');
+                              const full = `${country.dial}${digits}`;
+                              if (digits.length < 4 || !/^\+[0-9]{7,16}$/.test(full)) {
+                                throw new Error('Enter a valid phone number with country code.');
+                              }
+                              const result = await sendLoginCode(full);
+                              if (!result.authorized) setLoginStep('code');
+                            })
+                          }
+                        />
+                      </>
+                    ) : (
+                      <View style={styles.qrBlock}>
+                        {qr ? (
+                          <>
+                            <View style={styles.qrFrame}>
+                              <QRCode
+                                value={qr.url}
+                                size={190}
+                                backgroundColor={palette.elevated}
+                                color={palette.ink}
+                              />
+                            </View>
+                            <Text style={styles.qrSteps}>
+                              Open Telegram on another device → Settings → Devices → Link Desktop
+                              Device, then scan this code.
+                            </Text>
+                            {qrScanned ? (
+                              <Notice tone="success">Scanned — finishing sign-in…</Notice>
+                            ) : (
+                              <View style={styles.qrStatus}>
+                                <ActivityIndicator size="small" color={palette.accent} />
+                                <Text style={styles.footText}>Waiting for the scan…</Text>
+                              </View>
+                            )}
+                            <Button
+                              label="Cancel QR login"
+                              variant="secondary"
+                              onPress={cancelQrLogin}
+                            />
+                          </>
+                        ) : (
+                          <>
+                            <ActivityIndicator color={palette.accent} />
+                            <Text style={styles.qrSteps}>Preparing your QR code…</Text>
+                          </>
+                        )}
+                      </View>
+                    )}
+                  </View>
+
                   <Text style={styles.legal}>
                     By continuing you confirm you are allowed to access the selected channels.
-                    PicPocket is an independent open-source project, not affiliated with Telegram
-                    or Google.
+                    PicPocket is an independent open-source project, not affiliated with Telegram or
+                    Google.
                   </Text>
                 </>
               ) : null}
 
               {loginStep === 'code' ? (
                 <>
-                  <Label>Login code from Telegram</Label>
-                  <TextInput
-                    style={styles.input}
-                    value={code}
-                    onChangeText={setCode}
-                    keyboardType="number-pad"
-                    placeholder="12345"
-                    placeholderTextColor={colors.muted}
-                  />
-                  <Button
-                    label="Verify code"
-                    busy={busy}
-                    disabled={code.trim().length < 3}
-                    onPress={() =>
-                      void run(async () => {
-                        const result = await submitLoginCode(code);
-                        if (result.passwordNeeded) setLoginStep('password');
-                      })
-                    }
-                  />
-                  <Button
-                    label="Use a different number"
-                    variant="secondary"
-                    small
-                    onPress={() => setLoginStep('phone')}
-                  />
+                  <Text style={styles.title}>Enter your code</Text>
+                  <Text style={styles.subtitle}>
+                    Telegram just sent a login code to {country.dial}
+                    {phone.replace(/[^0-9]/g, '')}.
+                  </Text>
+                  {error ? <Notice tone="error">{error}</Notice> : null}
+                  {localError ? <Notice tone="error">{localError}</Notice> : null}
+                  <View style={styles.form}>
+                    <Label>Login code</Label>
+                    <TextInput
+                      style={[styles.input, styles.codeInput]}
+                      value={code}
+                      onChangeText={(value) => setCode(value.replace(/\s/g, ''))}
+                      keyboardType="number-pad"
+                      placeholder="12345"
+                      placeholderTextColor={palette.muted}
+                      maxLength={10}
+                      autoFocus
+                    />
+                    <Button
+                      label="Continue"
+                      icon={<Feather name="arrow-right" size={17} color={palette.accentInk} />}
+                      busy={busy}
+                      disabled={code.trim().length < 3}
+                      onPress={() =>
+                        void run(async () => {
+                          const result = await submitLoginCode(code);
+                          if (result.passwordNeeded) setLoginStep('password');
+                        })
+                      }
+                    />
+                    <Button
+                      label="Use a different number"
+                      variant="ghost"
+                      small
+                      onPress={() => setLoginStep('phone')}
+                    />
+                  </View>
                 </>
               ) : null}
 
               {loginStep === 'password' ? (
                 <>
-                  <Label>Two-step password</Label>
-                  <TextInput
-                    style={styles.input}
-                    value={password}
-                    onChangeText={setPassword}
-                    secureTextEntry
-                    placeholder="Your Telegram cloud password"
-                    placeholderTextColor={colors.muted}
-                  />
-                  <Button
-                    label="Sign in"
-                    busy={busy}
-                    disabled={password.length < 1}
-                    onPress={() => void run(async () => { await submitLoginPassword(password); })}
-                  />
+                  <Text style={styles.title}>Two-step verification</Text>
+                  <Text style={styles.subtitle}>
+                    This account is protected by a cloud password.
+                  </Text>
+                  {error ? <Notice tone="error">{error}</Notice> : null}
+                  {localError ? <Notice tone="error">{localError}</Notice> : null}
+                  <View style={styles.form}>
+                    <Label>Telegram password</Label>
+                    {secretField(password, setPassword, 'Cloud password', true)}
+                    <Button
+                      label="Sign in"
+                      icon={<Feather name="arrow-right" size={17} color={palette.accentInk} />}
+                      busy={busy}
+                      disabled={password.length === 0}
+                      onPress={() =>
+                        void run(async () => {
+                          await submitLoginPassword(password);
+                        })
+                      }
+                    />
+                  </View>
                 </>
               ) : null}
-            </Card>
+            </View>
           ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
@@ -230,26 +424,97 @@ export function Onboarding(): React.JSX.Element {
   );
 }
 
-const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: colors.bg },
-  flex: { flex: 1 },
-  content: { padding: space(4), gap: space(3) },
-  brand: { gap: space(2), paddingVertical: space(4) },
-  logo: { fontSize: 28, fontWeight: '700', color: colors.ink },
-  tagline: { fontSize: 13, color: colors.muted, lineHeight: 19 },
-  center: { alignItems: 'center', gap: space(2) },
-  help: { fontSize: 12, color: colors.muted },
-  legal: { fontSize: 11, color: colors.muted, lineHeight: 16, textAlign: 'center' },
-  phoneRow: { flexDirection: 'row', gap: space(2), alignItems: 'center' },
-  phoneInput: { flex: 1, minHeight: 48 },
-  input: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-    borderRadius: radius.md,
-    paddingHorizontal: space(3),
-    paddingVertical: space(3),
-    fontSize: 15,
-    color: colors.ink,
-    backgroundColor: colors.bg,
-  },
-});
+const createStyles = (colors: Palette) =>
+  StyleSheet.create({
+    safe: { flex: 1, backgroundColor: colors.bg },
+    flex: { flex: 1 },
+    topBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: space(4),
+      paddingVertical: space(3),
+    },
+    brand: { flexDirection: 'row', alignItems: 'center', gap: space(2) },
+    brandBadge: {
+      width: 32,
+      height: 32,
+      borderRadius: radius.sm,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.accent,
+    },
+    brandName: { fontSize: 14, fontWeight: '600', color: colors.ink },
+    content: {
+      paddingHorizontal: space(5),
+      paddingBottom: space(10),
+      paddingTop: space(2),
+      gap: space(3),
+    },
+    centerBlock: { alignItems: 'center', gap: space(3), paddingVertical: space(16) },
+    centerText: { fontSize: 13, color: colors.muted },
+    iconBadge: {
+      width: 48,
+      height: 48,
+      borderRadius: radius.md,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.accentSoft,
+      marginBottom: space(4),
+    },
+    title: { fontSize: 24, fontWeight: '600', color: colors.ink, letterSpacing: -0.3 },
+    subtitle: { fontSize: 13, color: colors.muted, lineHeight: 19, marginTop: space(2) },
+    form: { gap: space(3), marginTop: space(5) },
+    input: {
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      borderRadius: radius.md,
+      paddingHorizontal: space(3.5),
+      paddingVertical: space(3),
+      fontSize: 15,
+      color: colors.ink,
+      backgroundColor: colors.bg,
+      minHeight: 48,
+    },
+    codeInput: { fontSize: 18, textAlign: 'center', letterSpacing: 8 },
+    secretRow: { flexDirection: 'row', alignItems: 'center' },
+    secretInput: { flex: 1, paddingRight: space(10) },
+    secretToggle: {
+      position: 'absolute',
+      right: space(1),
+      width: 40,
+      height: 40,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    phoneRow: { flexDirection: 'row', gap: space(2), alignItems: 'center' },
+    phoneInput: { flex: 1 },
+    footCard: {
+      marginTop: space(6),
+      backgroundColor: colors.surface,
+      borderRadius: radius.md,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+      padding: space(4),
+      gap: space(1),
+    },
+    footTitle: { fontSize: 11, fontWeight: '600', color: colors.ink },
+    footText: { fontSize: 11, color: colors.muted, lineHeight: 16 },
+    qrBlock: { alignItems: 'center', gap: space(3), paddingVertical: space(2) },
+    qrFrame: {
+      padding: space(3),
+      borderRadius: radius.md,
+      backgroundColor: colors.elevated,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+    },
+    qrSteps: { fontSize: 12, color: colors.muted, lineHeight: 18, textAlign: 'center' },
+    qrStatus: { flexDirection: 'row', alignItems: 'center', gap: space(2) },
+    legal: {
+      fontSize: 11,
+      color: colors.muted,
+      lineHeight: 16,
+      textAlign: 'center',
+      marginTop: space(6),
+    },
+  });

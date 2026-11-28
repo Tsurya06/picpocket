@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -64,6 +65,10 @@ interface VaultContextValue {
   readonly autoSync: boolean;
   readonly scheduleTime: string;
   readonly lastSyncAt: number | null;
+  readonly qr: { readonly url: string; readonly expiresAt: number } | null;
+  readonly qrScanned: boolean;
+  startQrLogin: () => Promise<void>;
+  cancelQrLogin: () => void;
   unlockVault: (passphrase: string, mode: 'create' | 'unlock') => Promise<void>;
   sendLoginCode: (phone: string) => Promise<{ authorized: boolean }>;
   submitLoginCode: (code: string) => Promise<{ passwordNeeded: boolean }>;
@@ -111,6 +116,9 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const [autoSync, setAutoSyncState] = useState(false);
   const [scheduleTime, setScheduleTimeState] = useState(DEFAULT_SYNC_TIME);
   const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
+  const [qr, setQr] = useState<{ url: string; expiresAt: number } | null>(null);
+  const [qrScanned, setQrScanned] = useState(false);
+  const qrAbort = useRef<AbortController | null>(null);
 
   // Bundled with the app, so signing in is just "phone number → code".
   const readCredentials = useCallback(async (): Promise<TelegramCredentials> => appCredentials, []);
@@ -318,6 +326,43 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     [finishLogin],
   );
 
+  const startQrLogin = useCallback(async (): Promise<void> => {
+    qrAbort.current?.abort();
+    const controller = new AbortController();
+    qrAbort.current = controller;
+    setError(null);
+    setQr(null);
+    setQrScanned(false);
+    setBusy(true);
+    try {
+      const credentials = await readCredentials();
+      await telegramService.startQrLogin(
+        credentials,
+        (url, expiresAt) => {
+          setQr({ url, expiresAt });
+          setBusy(false);
+        },
+        { signal: controller.signal, onScanned: () => setQrScanned(true) },
+      );
+      setQr(null);
+      setQrScanned(false);
+      await finishLogin();
+    } catch (failure) {
+      if (!controller.signal.aborted) setError(cipherErrorMessage(failure));
+    } finally {
+      if (qrAbort.current === controller) qrAbort.current = null;
+      setBusy(false);
+    }
+  }, [finishLogin, readCredentials]);
+
+  const cancelQrLogin = useCallback((): void => {
+    qrAbort.current?.abort();
+    qrAbort.current = null;
+    setQr(null);
+    setQrScanned(false);
+    setBusy(false);
+  }, []);
+
   const submitLoginPassword = useCallback(
     async (password: string): Promise<void> => {
       setBusy(true);
@@ -433,6 +478,10 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       autoSync,
       scheduleTime,
       lastSyncAt,
+      qr,
+      qrScanned,
+      startQrLogin,
+      cancelQrLogin,
       unlockVault,
       sendLoginCode,
       submitLoginCode,
@@ -463,6 +512,10 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       autoSync,
       scheduleTime,
       lastSyncAt,
+      qr,
+      qrScanned,
+      startQrLogin,
+      cancelQrLogin,
       unlockVault,
       sendLoginCode,
       submitLoginCode,

@@ -16,7 +16,7 @@ import { telegramService } from '../../lib/telegram/service';
 import { loadRemoteWhatsAppBackup } from '../../lib/whatsapp/sync';
 import type { BackupMediaRef, WhatsAppBackupManifest } from '../../lib/whatsapp/types';
 import { Button, Card, Chip, Notice, Screen } from '../../ui';
-import { colors, radius, space } from '../../theme';
+import { radius, space, useStyles, useTheme, type Palette } from '../../theme';
 
 type Filter = 'all' | 'image' | 'video' | 'document';
 
@@ -32,6 +32,8 @@ const formatBytes = (bytes: number): string => {
 
 export default function VaultScreen(): JSX.Element {
   const { channel, account } = useVault();
+  const { palette: colors } = useTheme();
+  const styles = useStyles(createStyles);
   const [manifest, setManifest] = useState<WhatsAppBackupManifest | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -166,7 +168,8 @@ export default function VaultScreen(): JSX.Element {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: Palette) =>
+  StyleSheet.create({
   screen: { padding: 0 },
   list: { padding: space(4), paddingBottom: space(12) },
   header: { gap: space(2) },

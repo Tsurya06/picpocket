@@ -3,18 +3,27 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { VaultProvider, useVault } from '../state/VaultProvider';
 import { Onboarding } from '../screens/Onboarding';
-import { colors } from '../theme';
+import { ThemeProvider, useTheme } from '../theme';
 
 function Gate(): React.JSX.Element {
   const { stage } = useVault();
-  if (stage !== 'ready') return <Onboarding />;
+  const { mode, palette } = useTheme();
+  const barStyle = mode === 'dark' ? 'light' : 'dark';
+  if (stage !== 'ready') {
+    return (
+      <>
+        <StatusBar style={barStyle} />
+        <Onboarding />
+      </>
+    );
+  }
   return (
     <>
-      <StatusBar style="dark" />
+      <StatusBar style={barStyle} />
       <Stack
         screenOptions={{
           headerShown: false,
-          contentStyle: { backgroundColor: colors.bg },
+          contentStyle: { backgroundColor: palette.bg },
         }}
       />
     </>
@@ -24,9 +33,11 @@ function Gate(): React.JSX.Element {
 export default function RootLayout(): React.JSX.Element {
   return (
     <SafeAreaProvider>
-      <VaultProvider>
-        <Gate />
-      </VaultProvider>
+      <ThemeProvider>
+        <VaultProvider>
+          <Gate />
+        </VaultProvider>
+      </ThemeProvider>
     </SafeAreaProvider>
   );
 }

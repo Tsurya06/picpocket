@@ -199,6 +199,30 @@ class TelegramService {
     this.account = this.mapAccount(user);
   }
 
+  /**
+   * QR login, same flow as the web app: the link is shown as a QR code and is
+   * scanned by Telegram on another device.
+   */
+  async startQrLogin(
+    credentials: TelegramCredentials,
+    onUrl: (url: string, expiresAt: number) => void,
+    options: { signal?: AbortSignal; onScanned?: () => void } = {},
+  ): Promise<TelegramAccount> {
+    const client = this.createClient(credentials);
+    await withTimeout(
+      client.connect(),
+      CONNECT_TIMEOUT_MS,
+      'Could not reach Telegram. Check the internet connection and try again.',
+    );
+    const user = await client.signInQr({
+      onUrlUpdated: (url, expires) => onUrl(url, expires.getTime()),
+      ...(options.onScanned ? { onQrScanned: options.onScanned } : {}),
+      ...(options.signal ? { abortSignal: options.signal } : {}),
+    });
+    this.account = this.mapAccount(user);
+    return this.account;
+  }
+
   async exportSession(): Promise<string> {
     return this.requireClient().exportSession();
   }

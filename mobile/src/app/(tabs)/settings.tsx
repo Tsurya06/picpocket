@@ -2,12 +2,14 @@ import { useState, type JSX } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useVault } from '../../state/VaultProvider';
 import { Button, Card, Label, Notice, Screen, Value } from '../../ui';
-import { colors, radius, space } from '../../theme';
+import { radius, space, useStyles, useTheme, type Palette } from '../../theme';
 
 export default function SettingsScreen(): JSX.Element {
   const { account, channel, channels, refreshChannels, selectChannel, lock, signOut, busy, error } =
     useVault();
   const [localError, setLocalError] = useState<string | null>(null);
+  const { palette: colors } = useTheme();
+  const styles = useStyles(createStyles);
 
   const choose = async (id: string, title: string): Promise<void> => {
     setLocalError(null);
@@ -94,7 +96,8 @@ export default function SettingsScreen(): JSX.Element {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: Palette) =>
+  StyleSheet.create({
   screen: { padding: 0 },
   content: { padding: space(4), paddingBottom: space(12), gap: space(3) },
   muted: { fontSize: 12, color: colors.muted, lineHeight: 17 },

@@ -17,7 +17,7 @@ import type {
 import { hasAnyMedia } from '../../lib/whatsapp/types';
 import { isSyncDue } from '../../lib/schedule';
 import { Button, Card, Label, Notice, ProgressBar, Screen, Toggle } from '../../ui';
-import { colors, radius, space } from '../../theme';
+import { radius, space, useStyles, useTheme, type Palette } from '../../theme';
 
 const formatBytes = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`;
@@ -53,6 +53,8 @@ export default function WhatsAppScreen(): JSX.Element {
   const [progress, setProgress] = useState<BackupProgress | null>(null);
   const [scanProgress, setScanProgress] = useState<{ files: number; directories: number } | null>(null);
   const [busy, setBusy] = useState<'pick' | 'scan' | 'sync' | 'restore' | null>(null);
+  const { palette: colors } = useTheme();
+  const styles = useStyles(createStyles);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [timeDraft, setTimeDraft] = useState(scheduleTime);
@@ -388,7 +390,8 @@ export default function WhatsAppScreen(): JSX.Element {
   );
 }
 
-const styles = StyleSheet.create({
+const createStyles = (colors: Palette) =>
+  StyleSheet.create({
   screen: { padding: 0 },
   content: { padding: space(4), paddingBottom: space(12), gap: space(3) },
   spread: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space(3) },

@@ -1,18 +1,25 @@
 import { Tabs } from 'expo-router';
 import { Text } from 'react-native';
-import { colors } from '../../theme';
+import { useTheme } from '../../theme';
 
 const icon = (glyph: string) => (): React.JSX.Element =>
   <Text style={{ fontSize: 18 }}>{glyph}</Text>;
 
 export default function TabsLayout(): React.JSX.Element {
+  const { palette } = useTheme();
   return (
     <Tabs
       screenOptions={{
-        headerStyle: { backgroundColor: colors.surface },
-        headerTitleStyle: { fontSize: 16, color: colors.ink },
-        tabBarActiveTintColor: colors.accent,
-        tabBarInactiveTintColor: colors.muted,
+        headerStyle: { backgroundColor: palette.bg },
+        headerTitleStyle: { fontSize: 16, color: palette.ink },
+        headerShadowVisible: false,
+        tabBarStyle: {
+          backgroundColor: palette.bg,
+          borderTopColor: palette.border,
+        },
+        sceneStyle: { backgroundColor: palette.bg },
+        tabBarActiveTintColor: palette.accent,
+        tabBarInactiveTintColor: palette.muted,
       }}
     >
       <Tabs.Screen name="index" options={{ title: 'Vault', tabBarIcon: icon('🗂️') }} />
