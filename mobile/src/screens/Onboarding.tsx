@@ -78,7 +78,7 @@ export function Onboarding(): React.JSX.Element {
           {stage === 'credentials' ? (
             <Card
               title="1. Telegram app credentials"
-              subtitle="Create an app at my.telegram.org/apps and copy api_id and api_hash. They stay on this phone."
+              subtitle="Create an app at my.telegram.org/apps and copy api_id and api_hash. You enter this only once — it stays saved on this phone, so this screen should not come back."
             >
               <Label>api_id</Label>
               <TextInput

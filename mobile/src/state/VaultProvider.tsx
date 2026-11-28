@@ -84,6 +84,15 @@ const cipherErrorMessage = (error: unknown): string => {
   return 'Something went wrong. Please try again.';
 };
 
+/** One bad stored value must never throw away the saved Telegram credentials. */
+const readOr = async <T,>(read: () => Promise<T>, fallback: T): Promise<T> => {
+  try {
+    return await read();
+  } catch {
+    return fallback;
+  }
+};
+
 export function VaultProvider({ children }: { children: ReactNode }): React.JSX.Element {
   const [stage, setStage] = useState<Stage>('loading');
   const [busy, setBusy] = useState(false);
@@ -164,14 +173,20 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
 
   const boot = useCallback(async (): Promise<void> => {
     const credentials = await readCredentials();
-    const profile = await getJsonSetting<VaultProfile>('vaultProfile');
+    const profile = await readOr(() => getJsonSetting<VaultProfile>('vaultProfile'), null);
     setHasVault(profile !== null);
-    setMediaState(normalizeMediaSelection(await getJsonSetting('media')));
-    setAutoSyncState((await getSetting('autoSync')) === '1');
-    setScheduleTimeState(normalizeSyncTime((await getSetting('syncTime')) ?? DEFAULT_SYNC_TIME));
-    const sync = await getSetting('lastSyncAt');
+    setMediaState(
+      normalizeMediaSelection(await readOr(() => getJsonSetting('media'), null)),
+    );
+    setAutoSyncState((await readOr(() => getSetting('autoSync'), '0')) === '1');
+    setScheduleTimeState(
+      normalizeSyncTime(
+        (await readOr(() => getSetting('syncTime'), DEFAULT_SYNC_TIME)) ?? DEFAULT_SYNC_TIME,
+      ),
+    );
+    const sync = await readOr(() => getSetting('lastSyncAt'), null);
     setLastSyncAt(sync ? Number(sync) : null);
-    setFolder(await getJsonSetting<FolderChoice>('folder'));
+    setFolder(await readOr(() => getJsonSetting<FolderChoice>('folder'), null));
 
     if (!credentials) {
       setStage('credentials');
@@ -181,11 +196,18 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   }, [readCredentials]);
 
   useEffect(() => {
-    void boot().catch((failure: unknown) => {
+    void boot().catch(async (failure: unknown) => {
       setError(cipherErrorMessage(failure));
-      setStage('credentials');
+      // Only ask for api_id/api_hash when they really are not on this phone.
+      // A failed settings read used to look like a fresh install.
+      try {
+        const credentials = await readCredentials();
+        setStage(credentials ? 'unlock' : 'credentials');
+      } catch {
+        setStage('credentials');
+      }
     });
-  }, [boot]);
+  }, [boot, readCredentials]);
 
   const saveCredentials = useCallback(async (apiId: number, apiHash: string): Promise<void> => {
     if (!Number.isFinite(apiId) || apiId <= 0 || apiHash.trim().length < 10) {
