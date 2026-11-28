@@ -1,0 +1,145 @@
+/**
+ * Local cache for gallery previews and originals, kept in the app cache folder
+ * so a tile never talks to Telegram twice.
+ */
+import { Directory, File, Paths } from 'expo-file-system';
+import { vault } from '../crypto/vault';
+import { telegramService } from '../telegram/service';
+import type { MediaItem } from './types';
+
+const THUMB_DIR = 'pp-previews';
+const ORIGIN_DIR = 'pp-originals';
+const MAX_CONCURRENT = 4;
+
+let active = 0;
+const waiting: (() => void)[] = [];
+
+const withSlot = async <T,>(task: () => Promise<T>): Promise<T> => {
+  if (active >= MAX_CONCURRENT) {
+    await new Promise<void>((resolve) => waiting.push(resolve));
+  }
+  active += 1;
+  try {
+    return await task();
+  } finally {
+    active -= 1;
+    const next = waiting.shift();
+    if (next) next();
+  }
+};
+
+const dir = (base: Directory, name: string): Directory => {
+  const folder = new Directory(base, name);
+  if (!folder.exists) folder.create({ intermediates: true, idempotent: true });
+  return folder;
+};
+
+const safeName = (value: string): string => value.replace(/[^A-Za-z0-9._-]+/g, '-').slice(-80);
+
+const extensionFor = (mime: string): string => {
+  if (mime.includes('webp')) return '.webp';
+  if (mime.includes('png')) return '.png';
+  if (mime.includes('mp4')) return '.mp4';
+  if (mime.includes('quicktime')) return '.mov';
+  return '.jpg';
+};
+
+const writeFile = async (folder: Directory, name: string, bytes: Uint8Array): Promise<string> => {
+  const file = new File(folder, name);
+  if (file.exists) file.delete();
+  file.create({ intermediates: true });
+  await file.write(bytes);
+  return file.uri;
+};
+
+export const thumbnailCacheId = (item: MediaItem): string =>
+  item.packedThumb
+    ? `p${item.packedThumb.bundleMessageId}-${item.packedThumb.byteOffset}`
+    : `${item.messageId}`;
+
+const thumbExtension = (item: MediaItem): string =>
+  item.thumbMessageId === undefined && item.source === 'direct'
+    ? '.jpg'
+    : extensionFor(item.thumbMime ?? 'image/webp');
+
+/** Preview image for one tile, or null when the item has none. */
+export async function loadThumbnailUri(item: MediaItem): Promise<string | null> {
+  if (!item.hasThumb) return null;
+  const name = `${thumbnailCacheId(item)}${thumbExtension(item)}`;
+  const cached = new File(dir(Paths.cache, THUMB_DIR), name);
+  if (cached.exists) return cached.uri;
+
+  return withSlot(async () => {
+    const rechecked = new File(dir(Paths.cache, THUMB_DIR), name);
+    if (rechecked.exists) return rechecked.uri;
+
+    let plain: Uint8Array;
+    if (item.packedThumb) {
+      const slice = item.packedThumb;
+      const sealed = await telegramService.downloadRange(
+        item.channelId,
+        slice.bundleMessageId,
+        slice.byteOffset,
+        slice.byteLength,
+      );
+      plain = vault.decryptBytes(sealed, item.channelId);
+    } else {
+      const download = await telegramService.downloadThumb(
+        item.channelId,
+        item.messageId,
+        item.thumbMessageId,
+      );
+      plain = download.encrypted
+        ? vault.decryptBytes(download.bytes, item.channelId)
+        : download.bytes;
+    }
+
+    return writeFile(dir(Paths.cache, THUMB_DIR), name, plain);
+  });
+}
+
+export interface OriginalFile {
+  readonly uri: string;
+  readonly mimeType: string;
+}
+
+/** Full original, decrypted into the cache folder for viewing or saving. */
+export async function loadOriginalFile(
+  item: MediaItem,
+  onProgress?: (fraction: number) => void,
+): Promise<OriginalFile> {
+  const name = `${safeName(item.id)}${extensionFor(item.mimeType)}`;
+  const cached = new File(dir(Paths.cache, ORIGIN_DIR), name);
+  if (cached.exists) return { uri: cached.uri, mimeType: item.mimeType };
+
+  let sealed: Uint8Array;
+  if (item.packed) {
+    sealed = await telegramService.downloadRange(
+      item.channelId,
+      item.packed.bundleMessageId,
+      item.packed.byteOffset,
+      item.packed.byteLength,
+      onProgress ? { onProgress } : {},
+    );
+  } else {
+    sealed = await telegramService.downloadOriginal(
+      item.channelId,
+      item.messageId,
+      onProgress ? { onProgress } : {},
+    );
+  }
+
+  const plain = item.source === 'vault' ? vault.decryptBytes(sealed, item.channelId) : sealed;
+  const uri = await writeFile(dir(Paths.cache, ORIGIN_DIR), name, plain);
+  return { uri, mimeType: item.mimeType };
+}
+
+/** Copies a decrypted original into the app's documents so it survives cache clears. */
+export async function saveFileToDocuments(
+  sourceUri: string,
+  fileName: string,
+): Promise<string> {
+  const source = new File(sourceUri);
+  const bytes = new Uint8Array(await source.arrayBuffer());
+  return writeFile(dir(Paths.document, 'PicPocket'), safeName(fileName), bytes);
+}

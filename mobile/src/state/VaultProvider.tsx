@@ -75,6 +75,7 @@ interface VaultContextValue {
   submitLoginPassword: (password: string) => Promise<void>;
   refreshChannels: () => Promise<void>;
   selectChannel: (choice: ChannelChoice) => Promise<void>;
+  createChannel: (title: string) => Promise<void>;
   saveFolder: (choice: FolderChoice | null) => Promise<void>;
   setMedia: (next: WhatsAppMediaSelection) => void;
   setAutoSync: (enabled: boolean) => Promise<void>;
@@ -450,6 +451,36 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     [ensureVaultHeader],
   );
 
+  /** Same "new private vault channel" action the web picker offers. */
+  const createChannel = useCallback(
+    async (title: string): Promise<void> => {
+      setBusy(true);
+      setError(null);
+      try {
+        const created = await telegramService.createChannel(title);
+        setChannels((current) =>
+          [
+            ...current.filter((entry) => entry.id !== created.id),
+            {
+              id: created.id,
+              title: created.title,
+              kind: created.kind,
+              isCreator: true,
+              isAdmin: true,
+            },
+          ].sort((a, b) => a.title.localeCompare(b.title)),
+        );
+        await selectChannel({ id: created.id, title: created.title });
+      } catch (failure) {
+        setError(cipherErrorMessage(failure));
+        throw failure;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [selectChannel],
+  );
+
   const saveFolder = useCallback(async (choice: FolderChoice | null): Promise<void> => {
     setFolder(choice);
     if (choice) await setJsonSetting('folder', choice);
@@ -529,6 +560,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       submitLoginPassword,
       refreshChannels,
       selectChannel,
+      createChannel,
       saveFolder,
       setMedia,
       setAutoSync,
@@ -563,6 +595,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       submitLoginPassword,
       refreshChannels,
       selectChannel,
+      createChannel,
       saveFolder,
       setMedia,
       setAutoSync,

@@ -22,7 +22,7 @@ export default function TabsLayout(): React.JSX.Element {
         tabBarInactiveTintColor: palette.muted,
       }}
     >
-      <Tabs.Screen name="index" options={{ title: 'Vault', tabBarIcon: icon('🗂️') }} />
+      <Tabs.Screen name="index" options={{ title: 'Photos', tabBarIcon: icon('🖼️') }} />
       <Tabs.Screen name="whatsapp" options={{ title: 'WhatsApp', tabBarIcon: icon('💬') }} />
       <Tabs.Screen name="settings" options={{ title: 'Settings', tabBarIcon: icon('⚙️') }} />
     </Tabs>

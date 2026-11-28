@@ -27,7 +27,14 @@
     },
     "plugins": [
       "expo-router",
-      "expo-sqlite"
+      "expo-sqlite",
+      "expo-video",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "PicPocket needs access to your photos so it can encrypt and upload the ones you pick."
+        }
+      ]
     ]
   }
 }

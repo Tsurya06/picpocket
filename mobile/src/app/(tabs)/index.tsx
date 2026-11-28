@@ -1,201 +1,372 @@
-import { useCallback, useEffect, useState, type JSX } from 'react';
+/**
+ * Photos tab: the channel timeline, decrypted on the phone, with upload.
+ * Mirrors the web gallery: 3-column grid, filters, pull to refresh, viewer.
+ */
+import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
 import {
   ActivityIndicator,
   FlatList,
   Image,
-  Modal,
   Pressable,
+  RefreshControl,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import { File, Paths } from 'expo-file-system';
+import Feather from '@expo/vector-icons/Feather';
 import { useVault } from '../../state/VaultProvider';
-import { vault } from '../../lib/crypto/vault';
-import { telegramService } from '../../lib/telegram/service';
-import { loadRemoteWhatsAppBackup } from '../../lib/whatsapp/sync';
-import type { BackupMediaRef, WhatsAppBackupManifest } from '../../lib/whatsapp/types';
-import { Button, Card, Chip, Notice, Screen } from '../../ui';
+import { fetchTimelinePage } from '../../lib/media/timeline';
+import { loadThumbnailUri } from '../../lib/media/files';
+import { pickMedia, uploadAssets, type UploadProgress } from '../../lib/media/upload';
+import { telegramService, type TimelineOffset } from '../../lib/telegram/service';
+import type { MediaItem } from '../../lib/media/types';
+import { MediaViewer } from '../../components/MediaViewer';
+import { Button, Chip, Notice, ProgressBar, Screen } from '../../ui';
 import { radius, space, useStyles, useTheme, type Palette } from '../../theme';
 
-type Filter = 'all' | 'image' | 'video' | 'document';
+type Filter = 'all' | 'photo' | 'video' | 'file';
 
-const glyphFor = (ref: BackupMediaRef): string =>
-  ref.category === 'image' ? '🖼️' : ref.category === 'video' ? '🎬' : '📄';
-
-const formatBytes = (bytes: number): string => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+const duration = (seconds: number | undefined): string => {
+  if (!seconds) return '';
+  const total = Math.round(seconds);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 };
 
-export default function VaultScreen(): JSX.Element {
-  const { channel, account } = useVault();
-  const { palette: colors } = useTheme();
+function MediaTile({
+  item,
+  onPress,
+}: {
+  item: MediaItem;
+  onPress: () => void;
+}): JSX.Element {
   const styles = useStyles(createStyles);
-  const [manifest, setManifest] = useState<WhatsAppBackupManifest | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState<Filter>('all');
-  const [opening, setOpening] = useState<string | null>(null);
-  const [preview, setPreview] = useState<{ uri: string; name: string } | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const { palette } = useTheme();
+  const [uri, setUri] = useState<string | null>(null);
 
-  const load = useCallback(async (): Promise<void> => {
-    if (!channel) return;
+  useEffect(() => {
+    let alive = true;
+    setUri(null);
+    void loadThumbnailUri(item)
+      .then((next) => {
+        if (alive) setUri(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [item]);
+
+  return (
+    <Pressable style={styles.tile} onPress={onPress}>
+      {uri ? (
+        <Image source={{ uri }} style={styles.tileImage} resizeMode="cover" />
+      ) : (
+        <View style={styles.tileFallback}>
+          {item.kind === 'file' ? (
+            <Feather name="file-text" size={20} color={palette.muted} />
+          ) : (
+            <Feather
+              name={item.kind === 'video' ? 'film' : 'image'}
+              size={20}
+              color={palette.muted}
+            />
+          )}
+        </View>
+      )}
+      {item.kind === 'video' ? (
+        <View style={styles.tileBadge}>
+          <Feather name="play" size={10} color="#ffffff" />
+          {item.duration ? <Text style={styles.tileBadgeText}>{duration(item.duration)}</Text> : null}
+        </View>
+      ) : null}
+      {item.source === 'vault' ? (
+        <View style={styles.lockDot}>
+          <Feather name="lock" size={9} color="#ffffff" />
+        </View>
+      ) : null}
+    </Pressable>
+  );
+}
+
+export default function PhotosScreen(): JSX.Element {
+  const { channel, account } = useVault();
+  const { palette } = useTheme();
+  const styles = useStyles(createStyles);
+
+  const [items, setItems] = useState<MediaItem[]>([]);
+  const [cursor, setCursor] = useState<TimelineOffset | undefined>(undefined);
+  const [exhausted, setExhausted] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [skipped, setSkipped] = useState(0);
+  const [filter, setFilter] = useState<Filter>('all');
+  const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const [uploading, setUploading] = useState<UploadProgress | null>(null);
+
+  const loadFirst = useCallback(async (): Promise<void> => {
+    if (!channel) {
+      setItems([]);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
-      const found = await loadRemoteWhatsAppBackup(channel.id);
-      setManifest(found);
-      if (!found) setNote('No backup found in this channel yet. Run a WhatsApp backup first.');
-      else setNote(null);
+      const page = await fetchTimelinePage(channel.id);
+      setItems(page.items);
+      setSkipped(page.skipped);
+      setCursor(page.next);
+      setExhausted(!page.next);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Could not read the backup index.');
+      setError(failure instanceof Error ? failure.message : 'Could not read this channel.');
     } finally {
       setLoading(false);
     }
   }, [channel]);
 
   useEffect(() => {
-    setManifest(null);
-    void load();
-  }, [load]);
+    setItems([]);
+    setCursor(undefined);
+    setExhausted(false);
+    setNote(null);
+    void loadFirst();
+  }, [loadFirst]);
 
-  const openMedia = async (ref: BackupMediaRef): Promise<void> => {
-    if (!channel || ref.messageId === undefined) {
-      setError('This media entry has no Telegram message attached.');
+  const loadMore = useCallback(async (): Promise<void> => {
+    if (!channel || !cursor || loading || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await fetchTimelinePage(channel.id, cursor);
+      setItems((current) => {
+        const known = new Set(current.map((entry) => entry.id));
+        const merged = [...current, ...page.items.filter((entry) => !known.has(entry.id))];
+        return merged.sort((a, b) => b.takenAt - a.takenAt);
+      });
+      setSkipped((current) => current + page.skipped);
+      setCursor(page.next);
+      setExhausted(!page.next);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Could not load more items.');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [channel, cursor, loading, loadingMore]);
+
+  const visible = useMemo(
+    () => (filter === 'all' ? items : items.filter((item) => item.kind === filter)),
+    [filter, items],
+  );
+
+  useEffect(() => {
+    setViewerIndex((current) => {
+      if (current === null) return null;
+      if (visible.length === 0) return null;
+      return Math.min(current, visible.length - 1);
+    });
+  }, [visible.length]);
+
+  const upload = async (): Promise<void> => {
+    if (!channel) {
+      setError('Pick a vault channel in Settings first.');
       return;
     }
-    setOpening(ref.path);
     setError(null);
     setNote(null);
     try {
-      const raw = await telegramService.downloadOriginal(channel.id, ref.messageId);
-      const plain = vault.decryptBytes(raw, channel.id);
-      const cached = new File(Paths.cache, `view-${ref.path.split('/').pop() ?? 'media'}`);
-      if (cached.exists) cached.delete();
-      cached.create({ intermediates: true });
-      await cached.write(plain);
-      if (ref.category === 'image') setPreview({ uri: cached.uri, name: cached.name });
-      else setNote(`Saved to ${cached.uri}`);
+      const assets = await pickMedia();
+      if (assets.length === 0) return;
+      setUploading({ total: assets.length, completed: 0, currentName: '', fraction: 0 });
+      const result = await uploadAssets(channel.id, assets, setUploading);
+      setUploading(null);
+      if (result.uploaded > 0) {
+        setNote(`${result.uploaded} item${result.uploaded === 1 ? '' : 's'} uploaded and encrypted.`);
+        await loadFirst();
+      }
+      if (result.failed.length > 0) {
+        setError(
+          `${result.failed.length} could not upload — ${result.failed[0]?.reason ?? 'unknown error'}`,
+        );
+      }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'Could not open this file.');
-    } finally {
-      setOpening(null);
+      setUploading(null);
+      setError(failure instanceof Error ? failure.message : 'Upload failed.');
     }
   };
 
-  const media = manifest?.media ?? [];
-  const visible = media.filter((ref) => filter === 'all' || ref.category === filter);
-  const photos = media.filter((ref) => ref.category === 'image').length;
-  const videos = media.filter((ref) => ref.category === 'video').length;
-  const docs = media.filter((ref) => ref.category === 'document').length;
+  const remove = useCallback(async (item: MediaItem): Promise<void> => {
+    const ids = [item.messageId];
+    if (item.thumbMessageId !== undefined) ids.push(item.thumbMessageId);
+    await telegramService.deleteMessages(item.channelId, ids);
+    setItems((current) => current.filter((entry) => entry.id !== item.id));
+    setNote('Deleted from the channel.');
+  }, []);
+
+  const counts = useMemo(
+    () => ({
+      all: items.length,
+      photo: items.filter((item) => item.kind === 'photo').length,
+      video: items.filter((item) => item.kind === 'video').length,
+      file: items.filter((item) => item.kind === 'file').length,
+    }),
+    [items],
+  );
 
   return (
     <Screen style={styles.screen}>
       <FlatList
         data={visible}
-        keyExtractor={(item) => item.path}
-        numColumns={2}
+        keyExtractor={(item) => item.id}
+        numColumns={3}
         columnWrapperStyle={styles.column}
         contentContainerStyle={styles.list}
+        refreshControl={
+          <RefreshControl refreshing={loading} onRefresh={() => void loadFirst()} tintColor={palette.accent} />
+        }
+        onEndReachedThreshold={0.6}
+        onEndReached={() => void loadMore()}
         ListHeaderComponent={
           <View style={styles.header}>
-            <Card
-              title={channel ? `Backup: ${channel.title}` : 'No channel selected'}
-              subtitle={
-                account
-                  ? `Signed in as ${account.displayName}`
-                  : 'Select a channel in Settings to see its backups.'
-              }
-            >
-              {manifest ? (
-                <Text style={styles.meta}>
-                  {formatBytes(manifest.totalBytes)} · {media.length} media ·{' '}
-                  {manifest.database ? `DB ${formatBytes(manifest.database.size)}` : 'chat DB reused'}
+            <View style={styles.titleRow}>
+              <View style={styles.headerText}>
+                <Text style={styles.title}>{channel ? channel.title : 'No channel selected'}</Text>
+                <Text style={styles.subtitle}>
+                  {account ? `Signed in as ${account.displayName}` : 'Pick a channel in Settings.'}
+                  {items.length > 0 ? ` · ${items.length} item${items.length === 1 ? '' : 's'}` : ''}
+                  {skipped > 0 ? ` · ${skipped} locked` : ''}
                 </Text>
-              ) : null}
-              <View style={styles.filters}>
-                <Chip label={`All ${media.length}`} active={filter === 'all'} onPress={() => setFilter('all')} />
-                <Chip label={`Photos ${photos}`} active={filter === 'image'} onPress={() => setFilter('image')} />
-                <Chip label={`Videos ${videos}`} active={filter === 'video'} onPress={() => setFilter('video')} />
-                <Chip label={`Docs ${docs}`} active={filter === 'document'} onPress={() => setFilter('document')} />
               </View>
-              <Button label="Refresh" variant="secondary" small busy={loading} onPress={() => void load()} />
-              {error ? <Notice tone="error">{error}</Notice> : null}
-              {note ? <Notice tone="info">{note}</Notice> : null}
-            </Card>
+              <Button
+                label="Upload"
+                icon={<Feather name="upload" size={16} color={palette.accentInk} />}
+                onPress={() => void upload()}
+                disabled={!channel || uploading !== null}
+              />
+            </View>
+
+            {uploading ? (
+              <ProgressBar
+                fraction={
+                  uploading.total > 0
+                    ? (uploading.completed + uploading.fraction) / uploading.total
+                    : 0
+                }
+                label={`Uploading ${uploading.completed + 1}/${uploading.total} · ${uploading.currentName}`}
+              />
+            ) : null}
+
+            {error ? <Notice tone="error">{error}</Notice> : null}
+            {note ? <Notice tone="success">{note}</Notice> : null}
+
+            <View style={styles.filters}>
+              <Chip label={`All ${counts.all}`} active={filter === 'all'} onPress={() => setFilter('all')} />
+              <Chip
+                label={`Photos ${counts.photo}`}
+                active={filter === 'photo'}
+                onPress={() => setFilter('photo')}
+              />
+              <Chip
+                label={`Videos ${counts.video}`}
+                active={filter === 'video'}
+                onPress={() => setFilter('video')}
+              />
+              <Chip label={`Files ${counts.file}`} active={filter === 'file'} onPress={() => setFilter('file')} />
+            </View>
           </View>
         }
-        renderItem={({ item }) => (
-          <Pressable style={styles.tile} onPress={() => void openMedia(item)}>
-            <Text style={styles.tileGlyph}>{glyphFor(item)}</Text>
-            <Text style={styles.tileName} numberOfLines={2}>
-              {item.path.split('/').pop() ?? item.path}
-            </Text>
-            <Text style={styles.tileMeta}>{formatBytes(item.size)}</Text>
-            {opening === item.path ? (
-              <ActivityIndicator size="small" color={colors.accent} style={styles.tileBusy} />
-            ) : null}
-          </Pressable>
+        renderItem={({ item, index }) => (
+          <MediaTile item={item} onPress={() => setViewerIndex(index)} />
         )}
         ListEmptyComponent={
           loading ? (
             <View style={styles.center}>
-              <ActivityIndicator color={colors.accent} />
-              <Text style={styles.empty}>Reading the sealed index…</Text>
+              <ActivityIndicator color={palette.accent} />
+              <Text style={styles.empty}>Reading the channel…</Text>
             </View>
           ) : (
             <View style={styles.center}>
-              <Text style={styles.empty}>Nothing here yet.</Text>
+              <Feather name="image" size={24} color={palette.muted} />
+              <Text style={styles.empty}>
+                {channel
+                  ? 'Nothing here yet. Upload a photo, or open the web app and refresh.'
+                  : 'Choose a vault channel in Settings to see its photos.'}
+              </Text>
             </View>
           )
         }
+        ListFooterComponent={
+          <View style={styles.footer}>
+            {loadingMore ? <ActivityIndicator color={palette.accent} /> : null}
+            {!loadingMore && !exhausted && items.length > 0 ? (
+              <Button label="Load older" variant="secondary" small onPress={() => void loadMore()} />
+            ) : null}
+            {exhausted && items.length > 0 ? (
+              <Text style={styles.endText}>That is the whole channel.</Text>
+            ) : null}
+          </View>
+        }
       />
 
-      <Modal visible={preview !== null} animationType="fade" onRequestClose={() => setPreview(null)}>
-        <View style={styles.modal}>
-          <Pressable style={styles.modalClose} onPress={() => setPreview(null)}>
-            <Text style={styles.modalCloseText}>Close</Text>
-          </Pressable>
-          {preview ? <Image source={{ uri: preview.uri }} style={styles.image} resizeMode="contain" /> : null}
-          {preview ? <Text style={styles.modalCaption}>{preview.name}</Text> : null}
-        </View>
-      </Modal>
+      {viewerIndex !== null ? (
+        <MediaViewer
+          items={visible}
+          index={viewerIndex}
+          onIndexChange={setViewerIndex}
+          onClose={() => setViewerIndex(null)}
+          onDelete={remove}
+        />
+      ) : null}
     </Screen>
   );
 }
 
 const createStyles = (colors: Palette) =>
   StyleSheet.create({
-  screen: { padding: 0 },
-  list: { padding: space(4), paddingBottom: space(12) },
-  header: { gap: space(2) },
-  meta: { fontSize: 12, color: colors.muted },
-  filters: { flexDirection: 'row', flexWrap: 'wrap', gap: space(2), marginVertical: space(2) },
-  column: { gap: space(3) },
-  tile: {
-    flex: 1,
-    backgroundColor: colors.surface,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-    padding: space(3),
-    gap: 4,
-    marginBottom: space(3),
-    minHeight: 108,
-  },
-  tileGlyph: { fontSize: 20 },
-  tileName: { fontSize: 12, color: colors.ink, fontWeight: '500' },
-  tileMeta: { fontSize: 11, color: colors.muted },
-  tileBusy: { position: 'absolute', right: space(2), top: space(2) },
-  center: { alignItems: 'center', gap: space(2), paddingVertical: space(8) },
-  empty: { fontSize: 12, color: colors.muted, textAlign: 'center' },
-  modal: { flex: 1, backgroundColor: '#000000', justifyContent: 'center' },
-  modalClose: { position: 'absolute', top: 56, right: 20, zIndex: 2, padding: 8 },
-  modalCloseText: { color: '#ffffff', fontSize: 15, fontWeight: '600' },
-  image: { width: '100%', height: '80%' },
-  modalCaption: { color: '#ffffff', fontSize: 12, textAlign: 'center', padding: space(4) },
-});
+    screen: { padding: 0 },
+    list: { padding: space(4), paddingBottom: space(12) },
+    header: { gap: space(3), marginBottom: space(3) },
+    titleRow: { flexDirection: 'row', alignItems: 'center', gap: space(3) },
+    headerText: { flex: 1, gap: 2 },
+    title: { fontSize: 22, fontWeight: '600', color: colors.ink },
+    subtitle: { fontSize: 12, color: colors.muted },
+    filters: { flexDirection: 'row', flexWrap: 'wrap', gap: space(2) },
+    column: { gap: space(2) },
+    tile: {
+      flex: 1,
+      aspectRatio: 1,
+      borderRadius: radius.sm,
+      overflow: 'hidden',
+      backgroundColor: colors.surface,
+      marginBottom: space(2),
+    },
+    tileImage: { width: '100%', height: '100%' },
+    tileFallback: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+    tileBadge: {
+      position: 'absolute',
+      right: 6,
+      bottom: 6,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 3,
+      backgroundColor: 'rgba(0,0,0,0.55)',
+      paddingHorizontal: 5,
+      paddingVertical: 2,
+      borderRadius: radius.pill,
+    },
+    tileBadgeText: { color: '#ffffff', fontSize: 9, fontWeight: '600' },
+    lockDot: {
+      position: 'absolute',
+      left: 6,
+      top: 6,
+      width: 16,
+      height: 16,
+      borderRadius: 8,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: 'rgba(0,0,0,0.5)',
+    },
+    center: { alignItems: 'center', gap: space(3), paddingVertical: space(10) },
+    empty: { fontSize: 12, color: colors.muted, textAlign: 'center', lineHeight: 18 },
+    footer: { alignItems: 'center', gap: space(3), paddingVertical: space(4), minHeight: 48 },
+    endText: { fontSize: 11, color: colors.muted },
+  });

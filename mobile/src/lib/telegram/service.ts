@@ -10,7 +10,15 @@ import { Platform } from 'react-native';
 import type { Chat, Message } from '@mtcute/core';
 import { cryptoProvider } from './cryptoProvider';
 import { RnWebSocketTransport } from './transport';
-import { CHANNEL_HEADER_PREFIX, isBackupManifestCaption } from './captions';
+import {
+  CHANNEL_HEADER_PREFIX,
+  isBackupCaption,
+  isBackupManifestCaption,
+  isBundleCaption,
+  isMetaCaption,
+  parseBundleIndexCaption,
+  parseThumbCaption,
+} from './captions';
 import { channelHeaderCaption, parseChannelHeader, type ChannelHeader } from './channelHeader';
 
 export interface TelegramCredentials {
@@ -31,6 +39,38 @@ export interface ChannelSummary {
   readonly kind: 'channel' | 'group' | 'supergroup';
   readonly isCreator: boolean;
   readonly isAdmin: boolean;
+}
+
+export interface TimelineOffset {
+  readonly id: number;
+  readonly date: number;
+}
+
+/** Raw, still-encrypted media descriptor, same fields as the web timeline. */
+export interface RemoteMediaDescriptor {
+  readonly channelId: string;
+  readonly channelTitle: string;
+  readonly messageId: number;
+  readonly date: number;
+  readonly fileName: string;
+  readonly mimeType: string;
+  readonly size: number;
+  readonly width: number;
+  readonly height: number;
+  readonly duration?: number;
+  readonly kind: 'photo' | 'video' | 'file';
+  readonly vaultCaption: string | null;
+  readonly hasThumb: boolean;
+}
+
+/** One history page, already split like the web app splits it. */
+export interface ChannelMediaBatch {
+  readonly channelId: string;
+  readonly channelTitle: string;
+  readonly descriptors: readonly RemoteMediaDescriptor[];
+  readonly thumbs: readonly { readonly mid: string; readonly messageId: number }[];
+  readonly bundles: readonly { readonly messageId: number; readonly bundleId: string }[];
+  readonly next?: TimelineOffset;
 }
 
 export interface UploadInput {
@@ -57,6 +97,11 @@ const sleep = (ms: number): Promise<void> =>
 
 /** mtcute reconnects silently, so a dead network would spin forever otherwise. */
 const CONNECT_TIMEOUT_MS = 45_000;
+
+/** Same page size and range limits as the web client. */
+const MEDIA_PAGE_SIZE = 60;
+const RANGE_ALIGNMENT = 4096;
+const RANGE_CHUNK_BYTES = 1024 * 1024;
 
 const withTimeout = async <T,>(work: Promise<T>, ms: number, message: string): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -302,6 +347,130 @@ class TelegramService {
     return [...page];
   }
 
+  /**
+   * One page of channel history split into vault descriptors, sealed previews
+   * and packed-bundle indexes, exactly like the web app's fetchMediaBatch.
+   */
+  async fetchMediaBatch(
+    channelId: string,
+    params: { readonly offset?: TimelineOffset } = {},
+  ): Promise<ChannelMediaBatch> {
+    const client = this.requireClient();
+    const chat = await this.resolveChat(channelId);
+
+    return withFloodWait(async () => {
+      const page = await client.getHistory(chat.inputPeer, {
+        limit: MEDIA_PAGE_SIZE,
+        ...(params.offset ? { offset: params.offset } : {}),
+      });
+
+      const descriptors: RemoteMediaDescriptor[] = [];
+      const thumbs: { mid: string; messageId: number }[] = [];
+      const bundles: { messageId: number; bundleId: string }[] = [];
+
+      for (const message of page) {
+        const caption = message.text;
+        if (isBackupCaption(caption)) continue;
+        const media = message.media;
+        if (!media) continue;
+
+        if (media.type === 'document') {
+          const bundleIndex = parseBundleIndexCaption(caption);
+          if (bundleIndex) {
+            bundles.push({ messageId: message.id, bundleId: bundleIndex.bundleId });
+            continue;
+          }
+          if (isBundleCaption(caption)) continue;
+
+          const thumbId = parseThumbCaption(caption);
+          if (thumbId) {
+            thumbs.push({ mid: thumbId, messageId: message.id });
+            continue;
+          }
+
+          if (isMetaCaption(caption)) {
+            descriptors.push({
+              channelId,
+              channelTitle: chat.title,
+              messageId: message.id,
+              date: message.date.getTime(),
+              fileName: `vault_${message.id}.bin`,
+              mimeType: 'application/octet-stream',
+              size: media.fileSize ?? 0,
+              width: 0,
+              height: 0,
+              kind: 'file',
+              vaultCaption: caption,
+              hasThumb: false,
+            });
+            continue;
+          }
+
+          descriptors.push({
+            channelId,
+            channelTitle: chat.title,
+            messageId: message.id,
+            date: message.date.getTime(),
+            fileName: media.fileName ?? `document_${message.id}`,
+            mimeType: media.mimeType,
+            size: media.fileSize ?? 0,
+            width: 0,
+            height: 0,
+            kind: 'file',
+            vaultCaption: null,
+            hasThumb: media.thumbnails.length > 0,
+          });
+          continue;
+        }
+
+        if (media.type === 'photo') {
+          descriptors.push({
+            channelId,
+            channelTitle: chat.title,
+            messageId: message.id,
+            date: message.date.getTime(),
+            fileName: `photo_${message.id}.jpg`,
+            mimeType: 'image/jpeg',
+            size: media.fileSize ?? 0,
+            width: media.width,
+            height: media.height,
+            kind: 'photo',
+            vaultCaption: null,
+            hasThumb: media.thumbnails.length > 0,
+          });
+          continue;
+        }
+
+        if (media.type === 'video') {
+          descriptors.push({
+            channelId,
+            channelTitle: chat.title,
+            messageId: message.id,
+            date: message.date.getTime(),
+            fileName: media.fileName ?? `video_${message.id}.mp4`,
+            mimeType: media.mimeType,
+            size: media.fileSize ?? 0,
+            width: media.width,
+            height: media.height,
+            duration: media.duration,
+            kind: 'video',
+            vaultCaption: null,
+            hasThumb: media.thumbnails.length > 0,
+          });
+        }
+      }
+
+      return {
+        channelId,
+        channelTitle: chat.title,
+        descriptors,
+        thumbs,
+        bundles,
+        ...(page.next ? { next: { id: page.next.id, date: page.next.date } } : {}),
+      };
+    });
+  }
+
   async findBackupManifests(channelId: string): Promise<number[]> {
     const messages = await this.getHistory(channelId, 100);
     return messages
@@ -390,6 +559,85 @@ class TelegramService {
         ...(options.signal ? { abortSignal: options.signal } : {}),
       }),
     );
+  }
+
+  /** Telegram's thumbnails for direct media, or our sealed preview document. */
+  async downloadThumb(
+    channelId: string,
+    messageId: number,
+    thumbMessageId?: number,
+  ): Promise<{ bytes: Uint8Array; encrypted: boolean }> {
+    const client = this.requireClient();
+    const chat = await this.resolveChat(channelId);
+    const [message] = await client.getMessages(chat.inputPeer, [thumbMessageId ?? messageId]);
+    const media = message?.media;
+    if (!media) throw new Error('This message has no preview.');
+
+    if (thumbMessageId !== undefined) {
+      const bytes = await withFloodWait(() => client.downloadAsBuffer(media as never));
+      return { bytes, encrypted: true };
+    }
+
+    const thumbnails = 'thumbnails' in media ? media.thumbnails : [];
+    const thumb = thumbnails[thumbnails.length - 1];
+    if (!thumb) throw new Error('No preview was stored for this message.');
+    const bytes = await withFloodWait(() => client.downloadAsBuffer(thumb as never));
+    return { bytes, encrypted: false };
+  }
+
+  /**
+   * Exact byte slice of a packed bundle. Telegram rejects chunk reads that are
+   * not 4 KB aligned and inside one 1 MB block, so the loop respects both.
+   */
+  async downloadRange(
+    channelId: string,
+    messageId: number,
+    byteOffset: number,
+    byteLength: number,
+    options: { onProgress?: (fraction: number) => void; signal?: AbortSignal } = {},
+  ): Promise<Uint8Array> {
+    if (byteLength <= 0) throw new Error('The requested media slice is empty.');
+    const client = this.requireClient();
+    const chat = await this.resolveChat(channelId);
+    const [message] = await client.getMessages(chat.inputPeer, [messageId]);
+    const media = message?.media;
+    if (!media) throw new Error('This message has no downloadable bundle.');
+
+    const output = new Uint8Array(byteLength);
+    let written = 0;
+    let cursor = Math.floor(byteOffset / RANGE_ALIGNMENT) * RANGE_ALIGNMENT;
+    const end = byteOffset + byteLength;
+    const fileSize = 'fileSize' in media ? media.fileSize : undefined;
+
+    while (written < byteLength) {
+      if (fileSize !== undefined && cursor >= fileSize) break;
+      const remaining = end - cursor;
+      const nextBlock = (Math.floor(cursor / RANGE_CHUNK_BYTES) + 1) * RANGE_CHUNK_BYTES;
+      const withinBlock = nextBlock - cursor;
+      const desired = Math.ceil(remaining / RANGE_ALIGNMENT) * RANGE_ALIGNMENT;
+      const limit = Math.min(withinBlock, desired);
+      const part = await withFloodWait(() =>
+        client.downloadChunk({
+          location: media as never,
+          offset: cursor,
+          limit,
+          ...(options.signal ? { abortSignal: options.signal } : {}),
+        }),
+      );
+      if (part.byteLength === 0) break;
+
+      const from = Math.max(byteOffset, cursor);
+      const to = Math.min(end, cursor + part.byteLength);
+      if (to > from) {
+        output.set(part.subarray(from - cursor, to - cursor), written);
+        written += to - from;
+      }
+      cursor += limit;
+      options.onProgress?.(Math.min(1, written / byteLength));
+    }
+
+    if (written !== byteLength) throw new Error('The bundle slice was shorter than expected.');
+    return output;
   }
 
   async deleteMessages(channelId: string, ids: readonly number[]): Promise<void> {
