@@ -15,6 +15,7 @@ import {
   setSetting,
 } from '../lib/db';
 import { vault } from '../lib/crypto/vault';
+import { Pbkdf2WebViewBridge } from '../lib/crypto/pbkdf2WebView';
 import { bytesToUtf8, fromBase64, toBase64, utf8ToBytes } from '../lib/encoding';
 import {
   telegramService,
@@ -479,7 +480,12 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     ],
   );
 
-  return <VaultContext.Provider value={value}>{children}</VaultContext.Provider>;
+  return (
+    <VaultContext.Provider value={value}>
+      {children}
+      <Pbkdf2WebViewBridge />
+    </VaultContext.Provider>
+  );
 }
 
 export function useVault(): VaultContextValue {

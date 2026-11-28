@@ -5,6 +5,7 @@
  */
 import { gcm } from '@noble/ciphers/aes.js';
 import { pbkdf2Sha256 } from './pbkdf2';
+import { deriveKeyWithWebCrypto } from './pbkdf2WebView';
 
 export const PBKDF2_ITERATIONS = 600_000;
 export const SALT_BYTES = 16;
@@ -29,12 +30,14 @@ export async function deriveKey(
   if (passphrase.length < 8) {
     throw new Error('The vault passphrase must be at least 8 characters long.');
   }
-  return pbkdf2Sha256(
-    passphrase,
-    salt,
-    options.iterations ?? PBKDF2_ITERATIONS,
-    options.onProgress,
-  );
+  const iterations = options.iterations ?? PBKDF2_ITERATIONS;
+  // The phone's browser engine does this natively; JS is only the fallback.
+  const nativeKey = await deriveKeyWithWebCrypto(passphrase, salt, iterations);
+  if (nativeKey) {
+    options.onProgress?.(1);
+    return nativeKey;
+  }
+  return pbkdf2Sha256(passphrase, salt, iterations, options.onProgress);
 }
 
 /** Returns `iv || ciphertext || tag`, the layout WebCrypto produces. */
