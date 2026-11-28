@@ -15,6 +15,7 @@ const THUMB_QUALITY = 0.8;
 const MAX_CAPTION_LENGTH = 120;
 const MAX_NAME_LENGTH = 120;
 const PAUSE_BETWEEN_UPLOADS_MS = 1200;
+const MAX_IN_MEMORY_BYTES = 100 * 1024 * 1024;
 
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -101,6 +102,11 @@ export async function uploadAssets(
     onProgress({ total: assets.length, completed: uploaded, currentName: name, fraction: 0 });
 
     try {
+      // The whole file is sealed in memory on the phone, so a huge video would
+      // crash before Telegram ever sees it.
+      if ((asset.fileSize ?? 0) > MAX_IN_MEMORY_BYTES) {
+        throw new Error('Files above 100 MB must be uploaded from the web app.');
+      }
       const bytes = new Uint8Array(await new File(asset.uri).arrayBuffer());
       const mime = asset.mimeType ?? (isVideo ? 'video/mp4' : 'image/jpeg');
       const thumb = isVideo ? null : await makeThumbnail(asset.uri);
