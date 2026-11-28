@@ -125,27 +125,35 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   // Bundled with the app, so signing in is just "phone number → code".
   const readCredentials = useCallback(async (): Promise<TelegramCredentials> => appCredentials, []);
 
+  /**
+   * Prepares the selected channel. Like the web app, another vault's header in
+   * the channel is never a reason to refuse the switch: our own header is
+   * published next to it and the vault key stays usable.
+   */
   const ensureVaultHeader = useCallback(async (channelId: string): Promise<void> => {
     const profile = await getJsonSetting<VaultProfile>('vaultProfile');
     if (!profile) return;
-    const existing = await telegramService.findChannelHeader(channelId);
-    if (existing) {
-      const matched = await vault.syncChannelHeader(
-        channelId,
-        existing.header.saltB64,
-        existing.header.verifierB64,
-      );
-      if (matched) return;
-      // The channel belongs to another vault. Keep the app usable read-only.
-      throw new Error(
-        'This channel is locked with a different vault passphrase. Pick another channel.',
-      );
+    try {
+      const existing = await telegramService.findChannelHeader(channelId);
+      if (
+        existing &&
+        (await vault.syncChannelHeader(
+          channelId,
+          existing.header.saltB64,
+          existing.header.verifierB64,
+        ))
+      ) {
+        return;
+      }
+      await telegramService.publishChannelHeader(channelId, {
+        v: 1,
+        saltB64: profile.saltB64,
+        verifierB64: profile.verifierB64,
+      });
+    } catch {
+      // Read-only or offline: the switch still goes through, the vault key is
+      // the fallback for every upload and download.
     }
-    await telegramService.publishChannelHeader(channelId, {
-      v: 1,
-      saltB64: profile.saltB64,
-      verifierB64: profile.verifierB64,
-    });
   }, []);
 
   const loadChannels = useCallback(
@@ -423,15 +431,18 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
 
   const selectChannel = useCallback(
     async (choice: ChannelChoice): Promise<void> => {
+      // Switch first so the tap always shows a result, then prepare the header.
       setBusy(true);
       setError(null);
+      setInfo(null);
+      setChannel(choice);
+      await setJsonSetting('channel', choice);
       try {
         await ensureVaultHeader(choice.id);
-        setChannel(choice);
-        await setJsonSetting('channel', choice);
       } catch (failure) {
-        setError(cipherErrorMessage(failure));
-        throw failure;
+        setInfo(
+          `Switched to "${choice.title}", but its vault header could not be prepared: ${cipherErrorMessage(failure)}`,
+        );
       } finally {
         setBusy(false);
       }
