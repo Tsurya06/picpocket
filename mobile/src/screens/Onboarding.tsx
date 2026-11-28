@@ -74,11 +74,15 @@ export function Onboarding(): React.JSX.Element {
 
           {stage === 'unlock' ? (
             <Card
-              title={hasVault ? '1. Unlock the vault' : '1. Create a vault passphrase'}
+              title={
+                hasVault
+                  ? '1. Unlock your vault (not a Telegram login)'
+                  : '1. Choose your vault passphrase (not a Telegram login)'
+              }
               subtitle={
                 hasVault
-                  ? 'Use the same passphrase you use on the web app so both read the same backups.'
-                  : 'At least 8 characters. This key encrypts everything before it reaches Telegram, and it is never uploaded.'
+                  ? 'This passphrase is the key for the files already backed up. Use the same one as the web app. Telegram login comes next.'
+                  : 'You invent this passphrase yourself — at least 8 characters. It encrypts everything before it reaches Telegram and is never uploaded. Telegram login (phone number) comes next.'
               }
             >
               <Label>Passphrase</Label>
