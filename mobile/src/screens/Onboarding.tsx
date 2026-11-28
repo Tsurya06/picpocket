@@ -104,6 +104,12 @@ export function Onboarding(): React.JSX.Element {
                   })
                 }
               />
+              {busy ? (
+                <Text style={styles.help}>
+                  Building your encryption key on this phone. This can take up to half a minute the
+                  first time — keep the app open.
+                </Text>
+              ) : null}
             </Card>
           ) : null}
 

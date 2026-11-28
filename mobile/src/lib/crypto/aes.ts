@@ -8,6 +8,13 @@ import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
 export const PBKDF2_ITERATIONS = 600_000;
+/**
+ * noble yields to the event loop every `asyncTick` iterations. The default of
+ * 10 means 60,000 zero-delay timers, and React Native clamps every one of them
+ * to a few milliseconds: on a phone that turned a one-second derivation into
+ * minutes of spinner. 25,000 keeps the UI alive with ~24 yields.
+ */
+const PBKDF2_ASYNC_TICK = 25_000;
 export const SALT_BYTES = 16;
 export const IV_BYTES = 12;
 
@@ -25,7 +32,11 @@ export async function deriveKey(
   if (passphrase.length < 8) {
     throw new Error('The vault passphrase must be at least 8 characters long.');
   }
-  return pbkdf2Async(sha256, passphrase, salt, { c: iterations, dkLen: 32 });
+  return pbkdf2Async(sha256, passphrase, salt, {
+    c: iterations,
+    dkLen: 32,
+    asyncTick: PBKDF2_ASYNC_TICK,
+  });
 }
 
 /** Returns `iv || ciphertext || tag`, the layout WebCrypto produces. */

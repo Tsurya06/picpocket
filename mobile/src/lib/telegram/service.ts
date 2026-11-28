@@ -55,6 +55,23 @@ const errorMessage = (error: unknown): string =>
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
+/** mtcute reconnects silently, so a dead network would spin forever otherwise. */
+const CONNECT_TIMEOUT_MS = 45_000;
+
+const withTimeout = async <T,>(work: Promise<T>, ms: number, message: string): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
 /** Telegram flood limits pause the whole flow instead of failing the backup. */
 async function withFloodWait<T>(run: () => Promise<T>, onWait?: (seconds: number) => void): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
@@ -142,6 +159,11 @@ class TelegramService {
     phone: string,
   ): Promise<{ authorized: boolean }> {
     const client = this.createClient(credentials);
+    await withTimeout(
+      client.connect(),
+      CONNECT_TIMEOUT_MS,
+      'Could not reach Telegram. Check the internet connection and try again.',
+    );
     const sent = await withFloodWait(() => client.sendCode({ phone }));
     if (!('phoneCodeHash' in sent)) {
       this.account = this.mapAccount(sent);
@@ -187,7 +209,11 @@ class TelegramService {
   ): Promise<TelegramAccount> {
     const client = this.createClient(credentials);
     await client.importSession(session);
-    await client.connect();
+    await withTimeout(
+      client.connect(),
+      CONNECT_TIMEOUT_MS,
+      'Could not reach Telegram. Check the internet connection and try again.',
+    );
     const user = await client.getMe();
     this.account = this.mapAccount(user);
     return this.account;
