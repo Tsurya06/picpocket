@@ -82,12 +82,16 @@ class Vault {
 
   async unlock(
     passphrase: string,
-    options: { saltB64?: string; verifierB64?: string } = {},
+    options: {
+      saltB64?: string;
+      verifierB64?: string;
+      onProgress?: (fraction: number) => void;
+    } = {},
   ): Promise<{ saltB64: string; verifierB64: string }> {
     const salt = options.saltB64 ? fromBase64Url(options.saltB64) : randomBytes(SALT_BYTES);
     if (salt.byteLength !== SALT_BYTES) throw new Error('Invalid vault salt.');
 
-    const key = await deriveKey(passphrase, salt);
+    const key = await deriveKey(passphrase, salt, { onProgress: options.onProgress });
     if (options.verifierB64) {
       const verifier = options.verifierB64;
       if (!verifier.startsWith(VERIFIER_PREFIX)) throw new Error('Invalid vault verifier.');

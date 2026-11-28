@@ -50,6 +50,8 @@ interface FolderChoice {
 interface VaultContextValue {
   readonly stage: Stage;
   readonly busy: boolean;
+  /** 0..1 while the vault key is being derived, null otherwise. */
+  readonly keyProgress: number | null;
   readonly error: string | null;
   readonly info: string | null;
   readonly hasVault: boolean;
@@ -96,6 +98,7 @@ const readOr = async <T,>(read: () => Promise<T>, fallback: T): Promise<T> => {
 export function VaultProvider({ children }: { children: ReactNode }): React.JSX.Element {
   const [stage, setStage] = useState<Stage>('loading');
   const [busy, setBusy] = useState(false);
+  const [keyProgress, setKeyProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [hasVault, setHasVault] = useState(false);
@@ -228,11 +231,13 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     async (passphrase: string, mode: 'create' | 'unlock'): Promise<void> => {
       setBusy(true);
       setError(null);
+      setKeyProgress(0);
       try {
         const credentials = await readCredentials();
+        const onProgress = (fraction: number): void => setKeyProgress(fraction);
 
         if (mode === 'create') {
-          const result = await vault.unlock(passphrase);
+          const result = await vault.unlock(passphrase, { onProgress });
           const profile: VaultProfile = result;
           await setJsonSetting('vaultProfile', profile);
           setHasVault(true);
@@ -246,6 +251,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         await vault.unlock(passphrase, {
           saltB64: profile.saltB64,
           verifierB64: profile.verifierB64,
+          onProgress,
         });
         const connected = await connectStoredSession(credentials);
         if (!connected) setStage('login');
@@ -254,6 +260,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         throw failure;
       } finally {
         setBusy(false);
+        setKeyProgress(null);
       }
     },
     [connectStoredSession, readCredentials],
@@ -413,6 +420,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     () => ({
       stage,
       busy,
+      keyProgress,
       error,
       info,
       hasVault,
@@ -442,6 +450,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     [
       stage,
       busy,
+      keyProgress,
       error,
       info,
       hasVault,

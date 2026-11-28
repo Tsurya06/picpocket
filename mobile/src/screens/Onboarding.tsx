@@ -20,6 +20,7 @@ export function Onboarding(): React.JSX.Element {
   const {
     stage,
     busy,
+    keyProgress,
     error,
     info,
     hasVault,
@@ -106,8 +107,8 @@ export function Onboarding(): React.JSX.Element {
               />
               {busy ? (
                 <Text style={styles.help}>
-                  Building your encryption key on this phone. This can take up to half a minute the
-                  first time — keep the app open.
+                  Building your encryption key on this phone — keep the app open.
+                  {keyProgress !== null ? ` ${Math.round(keyProgress * 100)}% done` : ''}
                 </Text>
               ) : null}
             </Card>
