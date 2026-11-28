@@ -12,6 +12,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useVault } from '../state/VaultProvider';
 import { Button, Card, Label, Notice } from '../ui';
+import { CountryPicker } from '../components/CountryPicker';
+import { detectDefaultCountry, parseInternationalPhone, type Country } from '../lib/countries';
 import { colors, radius, space } from '../theme';
 
 type LoginStep = 'phone' | 'code' | 'password';
@@ -31,6 +33,7 @@ export function Onboarding(): React.JSX.Element {
   } = useVault();
 
   const [passphrase, setPassphrase] = useState('');
+  const [country, setCountry] = useState<Country>(detectDefaultCountry);
   const [phone, setPhone] = useState('');
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
@@ -116,32 +119,56 @@ export function Onboarding(): React.JSX.Element {
 
           {stage === 'login' ? (
             <Card
-              title="2. Sign in to Telegram"
-              subtitle="Your account is used only to read and write this vault's channels."
+              title="Connect your Telegram"
+              subtitle="Sign in with your own account. There is no bot, no token, and no server in between."
             >
               {loginStep === 'phone' ? (
                 <>
                   <Label>Phone number</Label>
-                  <TextInput
-                    style={styles.input}
-                    value={phone}
-                    onChangeText={setPhone}
-                    keyboardType="phone-pad"
-                    placeholder="+91 98765 43210"
-                    placeholderTextColor={colors.muted}
-                    autoComplete="tel"
-                  />
+                  <View style={styles.phoneRow}>
+                    <CountryPicker value={country} onChange={setCountry} />
+                    <TextInput
+                      style={[styles.input, styles.phoneInput]}
+                      value={phone}
+                      onChangeText={(value) => {
+                        const parsed = parseInternationalPhone(value);
+                        if (parsed) {
+                          setCountry(parsed.country);
+                          setPhone(parsed.national);
+                        } else {
+                          setPhone(value);
+                        }
+                      }}
+                      keyboardType="phone-pad"
+                      placeholder="Mobile number"
+                      placeholderTextColor={colors.muted}
+                      autoComplete="tel"
+                    />
+                  </View>
+                  <Text style={styles.help}>
+                    Choose your country code and enter your mobile number.
+                  </Text>
                   <Button
-                    label="Send code"
+                    label="Send login code"
                     busy={busy}
-                    disabled={phone.trim().length < 6}
+                    disabled={phone.trim().length < 4}
                     onPress={() =>
                       void run(async () => {
-                        const result = await sendLoginCode(phone);
+                        const digits = phone.replace(/[^0-9]/g, '');
+                        const full = `${country.dial}${digits}`;
+                        if (digits.length < 4 || !/^\+[0-9]{7,16}$/.test(full)) {
+                          throw new Error('Enter a valid phone number with country code.');
+                        }
+                        const result = await sendLoginCode(full);
                         if (!result.authorized) setLoginStep('code');
                       })
                     }
                   />
+                  <Text style={styles.legal}>
+                    By continuing you confirm you are allowed to access the selected channels.
+                    PicPocket is an independent open-source project, not affiliated with Telegram
+                    or Google.
+                  </Text>
                 </>
               ) : null}
 
@@ -212,6 +239,9 @@ const styles = StyleSheet.create({
   tagline: { fontSize: 13, color: colors.muted, lineHeight: 19 },
   center: { alignItems: 'center', gap: space(2) },
   help: { fontSize: 12, color: colors.muted },
+  legal: { fontSize: 11, color: colors.muted, lineHeight: 16, textAlign: 'center' },
+  phoneRow: { flexDirection: 'row', gap: space(2), alignItems: 'center' },
+  phoneInput: { flex: 1, minHeight: 48 },
   input: {
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.border,
