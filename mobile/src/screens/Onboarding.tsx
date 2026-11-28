@@ -207,7 +207,7 @@ export function Onboarding(): React.JSX.Element {
 
           {stage === 'login' ? (
             <View>
-              <StepBars step={hasVault ? 2 : 1} />
+              <StepBars step={1} />
               <View style={styles.iconBadge}>
                 <Feather
                   name={method === 'qr' ? 'maximize' : 'smartphone'}

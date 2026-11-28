@@ -201,17 +201,20 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     setFolder(await readOr(() => getJsonSetting<FolderChoice>('folder'), null));
 
     // Web order: a brand new user signs in to Telegram first and only then
-    // picks the passphrase that seals that session. An existing vault still
-    // opens first.
-    setStage(profile ? 'unlock' : 'login');
+    // picks the passphrase that seals that session. A vault left over from an
+    // unfinished setup has nothing to unlock yet, so it also starts at login;
+    // the passphrase is asked for once Telegram is connected.
+    const session = await readOr(() => getSetting('session'), null);
+    setStage(profile && session ? 'unlock' : 'login');
   }, []);
 
   useEffect(() => {
     void boot().catch(async (failure: unknown) => {
       setError(cipherErrorMessage(failure));
-      // Nothing to ask the user for: opening the vault is the next step even
-      // when a stored setting could not be read.
-      setStage('unlock');
+      // Nothing to ask the user for: signing in to Telegram is the next step even
+      // when a stored setting could not be read. A real vault is asked for after
+      // the session is back.
+      setStage('login');
     });
   }, [boot]);
 
