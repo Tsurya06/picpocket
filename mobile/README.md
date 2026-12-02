@@ -9,7 +9,7 @@ the main screen.
 cd mobile
 npm install            # already installed in this workspace
 npx expo start         # scan the QR with Expo Go for the UI
-npx expo run:android   # development build (needed for nothing here, but useful)
+npm run android:dev    # development build (needed for background sync)
 npx tsc --noEmit       # typecheck
 ```
 
@@ -36,7 +36,7 @@ production build — Expo Go does not run the worker reliably.
 
 ```bash
 cd mobile
-npx expo run:android        # builds + installs on a USB-connected phone
+npm run android:dev         # prebuild + gradle install on a USB-connected phone
 # or, cloud build:
 npx eas-cli@latest build --profile development --platform android
 ```
