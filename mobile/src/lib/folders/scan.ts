@@ -6,6 +6,7 @@
  */
 import { Directory, File } from 'expo-file-system';
 import { kindForFile, mimeForFile, shouldSkipName } from './classify';
+import { documentUriOf, folderTreeUriOf } from './uri';
 import type { FolderFile, FolderScan } from './types';
 
 const MAX_FILES = 20_000;
@@ -31,16 +32,77 @@ const abortIfNeeded = (signal: AbortSignal | undefined, message: string): void =
 
 const yieldToUi = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
+/** True only for a real file, never for a folder wrapped as one. */
+const isRealFile = (file: File): boolean => {
+  try {
+    return file.exists;
+  } catch {
+    return false;
+  }
+};
+
+const safeSize = (file: File): number => {
+  try {
+    return typeof file.size === 'number' ? file.size : 0;
+  } catch {
+    return 0;
+  }
+};
+
+const safeModifiedAt = (file: File): number => {
+  try {
+    const value = file.modificationTime;
+    return typeof value === 'number' ? value : 0;
+  } catch {
+    return 0;
+  }
+};
+
 export async function scanFolder(root: Directory, options: FolderScanOptions = {}): Promise<FolderScan> {
   const files: FolderFile[] = [];
+  /** Guards against a provider that maps a child back onto a folder we already read. */
+  const visited = new Set<string>();
   let skipped = 0;
   let tooLarge = 0;
   let directories = 0;
   let sinceYield = 0;
 
+  const addFile = async (file: File, name: string, prefix: string): Promise<void> => {
+    const size = safeSize(file);
+    if (size > MAX_FOLDER_FILE_BYTES) {
+      tooLarge += 1;
+      return;
+    }
+
+    const kind = kindForFile(name);
+    const modifiedAt = safeModifiedAt(file);
+    files.push({
+      file,
+      name,
+      path: `${prefix}${name}`,
+      size,
+      kind,
+      mime: mimeForFile(name, kind),
+      signature: `${size}:${modifiedAt}`,
+      modifiedAt,
+    });
+
+    sinceYield += 1;
+    if (sinceYield >= YIELD_EVERY) {
+      sinceYield = 0;
+      options.onProgress?.({ files: files.length, directories, path: prefix });
+      await yieldToUi();
+      abortIfNeeded(options.signal, 'Folder scan cancelled.');
+    }
+  };
+
   const walk = async (directory: Directory, prefix: string, depth: number): Promise<void> => {
     if (depth > MAX_DEPTH || files.length >= MAX_FILES) return;
     abortIfNeeded(options.signal, 'Folder scan cancelled.');
+
+    const key = directory.uri.replace(/\/+$/, '');
+    if (visited.has(key)) return;
+    visited.add(key);
     directories += 1;
 
     let entries: (Directory | File)[];
@@ -65,37 +127,31 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
         continue;
       }
 
-      if (entry instanceof Directory) {
-        await walk(entry, `${prefix}${name}/`, depth + 1);
+      const single = documentUriOf(entry.uri);
+      if (single === null) {
+        // A plain path (iOS, or a copied file): the class it came as is right.
+        if (entry instanceof Directory) {
+          await walk(entry, `${prefix}${name}/`, depth + 1);
+          continue;
+        }
+        await addFile(entry, name, prefix);
         continue;
       }
 
-      const size = typeof entry.size === 'number' ? entry.size : 0;
-      if (size > MAX_FOLDER_FILE_BYTES) {
-        tooLarge += 1;
+      // Android SAF entries always come back as folders, so ask the single-document
+      // form whether this entry is a real file before walking into it.
+      const file = new File(single);
+      if (isRealFile(file)) {
+        await addFile(file, name, prefix);
         continue;
       }
 
-      const kind = kindForFile(name);
-      const modifiedAt = typeof entry.modificationTime === 'number' ? entry.modificationTime : 0;
-      files.push({
-        file: entry,
-        name,
-        path: `${prefix}${name}`,
-        size,
-        kind,
-        mime: mimeForFile(name, kind),
-        signature: `${size}:${modifiedAt}`,
-        modifiedAt,
-      });
-
-      sinceYield += 1;
-      if (sinceYield >= YIELD_EVERY) {
-        sinceYield = 0;
-        options.onProgress?.({ files: files.length, directories, path: prefix });
-        await yieldToUi();
-        abortIfNeeded(options.signal, 'Folder scan cancelled.');
+      const folderUri = folderTreeUriOf(entry.uri);
+      if (folderUri === null) {
+        skipped += 1;
+        continue;
       }
+      await walk(new Directory(folderUri), `${prefix}${name}/`, depth + 1);
     }
 
     options.onProgress?.({ files: files.length, directories, path: prefix });

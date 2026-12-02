@@ -49,7 +49,9 @@ export function describeFolderSyncResult(result: FolderSyncResult): string {
     parts.push(`${result.failed} failed${result.failedName ? ` (${result.failedName})` : ''}`);
   }
   if (result.tooLarge > 0) parts.push(`${result.tooLarge} over 100 MB skipped`);
-  return parts.length > 0 ? parts.join(' · ') : 'Nothing new to upload.';
+  // Scan found files but every one of them was already uploaded.
+  if (result.skipped > 0) return 'Everything in this folder is already uploaded.';
+  return 'No files found in the selected folder.';
 }
 
 export interface FolderSyncOptions {

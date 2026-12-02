@@ -10,6 +10,7 @@ import {
   lastScheduledAt,
   nextScheduledAt,
 } from '../mobile/src/lib/folders/schedule';
+import { documentUriOf, folderTreeUriOf } from '../mobile/src/lib/folders/uri';
 
 const at = (day: number, hour: number, minute = 0): number =>
   new Date(2026, 0, day, hour, minute, 0, 0).getTime();
@@ -46,6 +47,28 @@ describe('folder file classification', () => {
     expect(shouldSkipName('video.mp4.part')).toBe(true);
     expect(shouldSkipName('IMG_0042.jpg')).toBe(false);
     expect(shouldSkipName('holiday.jpg')).toBe(false);
+  });
+});
+
+describe('folder sync SAF uris', () => {
+  const authority = 'content://com.android.externalstorage.documents';
+
+  it('turns a folder child into a single document the entry can be read from', () => {
+    const child = `${authority}/tree/primary%3ADCIM%2FCamera/document/primary%3ADCIM%2FCamera%2FIMG_1.jpg`;
+    expect(documentUriOf(child)).toBe(`${authority}/document/primary%3ADCIM%2FCamera%2FIMG_1.jpg`);
+    expect(folderTreeUriOf(child)).toBe(`${authority}/tree/primary%3ADCIM%2FCamera%2FIMG_1.jpg`);
+  });
+
+  it('handles the trailing slash that folder entries carry', () => {
+    const child = `${authority}/tree/primary%3ADCIM/document/primary%3ADCIM%2FScreenshots/`;
+    expect(documentUriOf(child)).toBe(`${authority}/document/primary%3ADCIM%2FScreenshots`);
+  });
+
+  it('leaves uris that are not tree children alone', () => {
+    expect(documentUriOf(`${authority}/tree/primary%3ADCIM`)).toBeNull();
+    expect(documentUriOf('file:///data/user/0/app/cache/a.jpg')).toBeNull();
+    expect(folderTreeUriOf(`${authority}/document/primary%3ADCIM`)).toBeNull();
+    expect(folderTreeUriOf('file:///data/user/0/app/cache/a.jpg')).toBeNull();
   });
 });
 
