@@ -1,14 +1,19 @@
 /**
  * Walks any folder the user picked (Camera, Download, DCIM …) through Android's
- * Storage Access Framework, the same way the WhatsApp backup walks its folder.
- * `list()` already returns each file's size, so a large folder is read without
- * a round trip per file.
+ * Storage Access Framework.
  *
- * The scan also counts what it saw (`entries`, `directories`, `unreadable`), so
- * an empty run can say whether the folder was really empty or whether entries
- * could not be read.
+ * Two things make this work on real phones:
+ * - expo's `list()` reports every SAF child as a folder (it resolves children
+ *   through the tree root), so the type can never be trusted.
+ * - Asking whether a child is a file through `File.exists` relies on the
+ *   single-document uri, which not every provider answers for.
+ *
+ * So each child is tested by actually opening it (`getInfoAsync`), which is the
+ * same read the uploader needs. If a folder lists nothing through `list()`, the
+ * legacy SAF listing is tried before calling the folder empty.
  */
 import { Directory, File } from 'expo-file-system';
+import { getInfoAsync, readDirectoryAsync } from 'expo-file-system/legacy';
 import { kindForFile, mimeForFile, shouldSkipName } from './classify';
 import { documentUriOf, fileNameOf, folderTreeUriOf } from './uri';
 import type { FolderFile, FolderScan } from './types';
@@ -36,15 +41,6 @@ const abortIfNeeded = (signal: AbortSignal | undefined, message: string): void =
 
 const yieldToUi = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-/** True only for a real file, never for a folder wrapped as one. */
-const isRealFile = (file: File): boolean => {
-  try {
-    return file.exists;
-  } catch {
-    return false;
-  }
-};
-
 const safeSize = (file: File): number => {
   try {
     return typeof file.size === 'number' ? file.size : 0;
@@ -62,6 +58,39 @@ const safeModifiedAt = (file: File): number => {
   }
 };
 
+/** True when the entry can be opened as a file. Opening is what uploading needs. */
+const canReadAsFile = async (uri: string): Promise<boolean> => {
+  try {
+    const info = await getInfoAsync(uri);
+    return info.exists === true && info.isDirectory !== true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Child uris of one folder. `list()` first (fast, one query); when a provider
+ * hands back nothing, the legacy SAF listing gets a chance before we call the
+ * folder empty.
+ */
+const listChildUris = async (directory: Directory, depth: number): Promise<string[]> => {
+  try {
+    const listed = directory.list();
+    if (listed.length > 0) return listed.map((entry) => entry.uri);
+  } catch {
+    if (depth === 0) {
+      throw new Error(
+        'Android no longer allows reading that folder. Tap Change and pick the folder again.',
+      );
+    }
+  }
+  try {
+    return await readDirectoryAsync(directory.uri);
+  } catch {
+    return [];
+  }
+};
+
 export async function scanFolder(root: Directory, options: FolderScanOptions = {}): Promise<FolderScan> {
   const files: FolderFile[] = [];
   /** Guards against a provider that maps a child back onto a folder we already read. */
@@ -73,7 +102,8 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
   let unreadable = 0;
   let sinceYield = 0;
 
-  const addFile = async (file: File, name: string, prefix: string): Promise<void> => {
+  const addFile = async (uri: string, name: string, prefix: string): Promise<void> => {
+    const file = new File(uri);
     const size = safeSize(file);
     if (size > MAX_FOLDER_FILE_BYTES) {
       tooLarge += 1;
@@ -103,63 +133,51 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
   };
 
   /** False when the folder could not be read at all (missing permission, loop). */
-  const walk = async (directory: Directory, prefix: string, depth: number): Promise<boolean> => {
+  const walk = async (directoryUri: string, prefix: string, depth: number): Promise<boolean> => {
     if (depth > MAX_DEPTH || files.length >= MAX_FILES) return true;
     abortIfNeeded(options.signal, 'Folder scan cancelled.');
 
-    const key = directory.uri.replace(/\/+$/, '');
+    const key = directoryUri.replace(/\/+$/, '');
     if (visited.has(key)) return false;
     visited.add(key);
     directories += 1;
 
-    let items: (Directory | File)[];
-    try {
-      items = directory.list();
-    } catch (error) {
-      if (depth === 0) {
-        throw new Error(
-          'Android no longer allows reading that folder. Tap Choose and pick the folder again.',
-        );
-      }
-      void error;
-      return false;
-    }
-
-    for (const entry of items) {
+    const children = await listChildUris(new Directory(key), depth);
+    for (const childUri of children) {
       if (files.length >= MAX_FILES) return true;
       entries += 1;
+
       // The uri only carries the encoded document id, so read the real name from it.
-      const name = fileNameOf(entry.uri) ?? entry.name;
+      const name = fileNameOf(childUri) ?? childUri.split('/').filter(Boolean).pop() ?? 'item';
       if (shouldSkipName(name)) {
         skipped += 1;
         continue;
       }
 
-      const single = documentUriOf(entry.uri);
+      const single = documentUriOf(childUri);
       if (single === null) {
-        // A plain path (iOS, or a copied file): the class it came as is right.
-        if (entry instanceof Directory) {
-          await walk(entry, `${prefix}${name}/`, depth + 1);
+        // A plain path (iOS, or a copied file): ask the path itself.
+        const fileUri = childUri.replace(/\/+$/, '');
+        if (await canReadAsFile(fileUri)) {
+          await addFile(fileUri, name, prefix);
           continue;
         }
-        await addFile(entry, name, prefix);
+        const listed = await walk(fileUri, `${prefix}${name}/`, depth + 1);
+        if (!listed) unreadable += 1;
         continue;
       }
 
-      // Android SAF entries always come back as folders, so ask the single-document
-      // form whether this entry is a real file before walking into it.
-      const file = new File(single);
-      if (isRealFile(file)) {
-        await addFile(file, name, prefix);
+      if (await canReadAsFile(single)) {
+        await addFile(single, name, prefix);
         continue;
       }
 
-      const folderUri = folderTreeUriOf(entry.uri);
+      const folderUri = folderTreeUriOf(childUri);
       if (folderUri === null) {
         unreadable += 1;
         continue;
       }
-      const listed = await walk(new Directory(folderUri), `${prefix}${name}/`, depth + 1);
+      const listed = await walk(folderUri, `${prefix}${name}/`, depth + 1);
       if (!listed) unreadable += 1;
     }
 
@@ -167,7 +185,7 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
     return true;
   };
 
-  await walk(root, '', 0);
+  await walk(root.uri, '', 0);
   abortIfNeeded(options.signal, 'Folder scan cancelled.');
 
   const scan: FolderScan = {

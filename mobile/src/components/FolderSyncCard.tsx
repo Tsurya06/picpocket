@@ -209,8 +209,9 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
                 <Text style={[styles.path, { color: palette.muted }]}>{settings.lastNote}</Text>
               ) : null}
               <Text style={[styles.path, { color: palette.muted }]}>
-                Files above 100 MB are skipped. Android can delay or skip background runs to save battery;
-                if that happens the next time you open the app does the upload.
+                Android's own folder picker shows folders only, so a folder can look empty there and still
+                hold photos. Files above 100 MB are skipped. Background runs can be delayed by Android to
+                save battery; opening the app catches up.
               </Text>
               <Button label="Forget folder" small variant="ghost" onPress={() => void forgetFolder()} />
             </>
