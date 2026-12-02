@@ -1,7 +1,6 @@
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { LayoutProbe } from '../components/LayoutProbe';
 import { VaultProvider, useVault } from '../state/VaultProvider';
 import { Onboarding } from '../screens/Onboarding';
 import { ThemeProvider, useTheme } from '../theme';
@@ -39,7 +38,6 @@ export default function RootLayout(): React.JSX.Element {
           <Gate />
         </VaultProvider>
       </ThemeProvider>
-      {__DEV__ ? <LayoutProbe /> : null}
     </SafeAreaProvider>
   );
 }

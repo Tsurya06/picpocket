@@ -39,7 +39,6 @@ interface BridgeWebViewProps {
   readonly androidLayerType?: 'none' | 'software' | 'hardware';
   readonly source?: { readonly html: string; readonly baseUrl: string };
   readonly onMessage?: (event: WebViewEvent) => void;
-  readonly onLoadEnd?: () => void;
 }
 
 const WebView = NativeWebView as unknown as React.ForwardRefExoticComponent<
@@ -112,7 +111,10 @@ export async function deriveKeyWithWebCrypto(
   iterations: number,
 ): Promise<Uint8Array | null> {
   const send = bridge.send;
-  if (!bridge.ready || !send) return null;
+  if (!bridge.ready || !send) {
+    if (__DEV__) console.log('[keybridge] not loaded, deriving in JS (slower)');
+    return null;
+  }
 
   bridge.lastId += 1;
   const id = bridge.lastId;
@@ -137,30 +139,15 @@ export async function deriveKeyWithWebCrypto(
 }
 
 /**
- * Kept off the visible screen: an Android WebView paints its own opaque white
- * surface and ignores `opacity`.
- *
- * The host is the important part. The WebView's own `position: absolute` and
- * 1x1 size were ignored on Android, so it behaved like a flex sibling of the
- * app and split the screen with it: the app got the top half and a white
- * WebView the bottom half, on every screen. A fixed 1x1 parent gives the
- * WebView nothing to grow into, whatever it does with its own style.
+ * The 1x1 host is what keeps the bridge invisible. Android WebView paints its
+ * own opaque white surface and ignored this view's `position: absolute` and
+ * 1x1 size, so it behaved like a flex sibling of the whole app and kept the
+ * bottom half of the screen for that surface. Inside a fixed 1x1 box it has
+ * nothing to grow into, whatever it does with its own style, and a 1x1 page
+ * still loads and runs WebCrypto.
  */
 const styles = StyleSheet.create({
-  host: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-    width: 1,
-    height: 1,
-    overflow: 'hidden',
-  },
-  hidden: {
-    width: 1,
-    height: 1,
-    opacity: 0,
-    backgroundColor: 'transparent',
-  },
+  host: { position: 'absolute', left: 0, top: 0, width: 1, height: 1, overflow: 'hidden' },
 });
 
 /** Must stay mounted while the app runs; it only computes keys on demand. */
@@ -177,6 +164,10 @@ export function Pbkdf2WebViewBridge(): React.JSX.Element {
     [],
   );
 
+  const sendScript = (script: string): void => {
+    webViewRef.current?.injectJavaScript(script);
+  };
+
   const handleMessage = (event: WebViewEvent): void => {
     let data: { ready?: boolean; id?: number; key?: string; error?: string };
     try {
@@ -185,7 +176,10 @@ export function Pbkdf2WebViewBridge(): React.JSX.Element {
       return;
     }
     if (typeof data.ready === 'boolean') {
+      // The page has run, so it answers injected scripts from here on.
       bridge.ready = data.ready;
+      bridge.send = data.ready ? sendScript : null;
+      if (__DEV__) console.log(`[keybridge] webcrypto ${data.ready ? 'ready' : 'unavailable'}`);
       return;
     }
     const pending = bridge.pending;
@@ -208,7 +202,7 @@ export function Pbkdf2WebViewBridge(): React.JSX.Element {
     <View style={styles.host} pointerEvents="none">
       <WebView
         ref={webViewRef}
-        style={styles.hidden}
+        style={StyleSheet.absoluteFill}
         pointerEvents="none"
         originWhitelist={['*']}
         javaScriptEnabled
@@ -216,11 +210,6 @@ export function Pbkdf2WebViewBridge(): React.JSX.Element {
         androidLayerType="none"
         source={{ html: PAGE, baseUrl: 'https://picpocket.vault/' }}
         onMessage={handleMessage}
-        onLoadEnd={() => {
-          bridge.send = (script: string) => {
-            webViewRef.current?.injectJavaScript(script);
-          };
-        }}
       />
     </View>
   );

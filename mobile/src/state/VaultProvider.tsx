@@ -8,7 +8,6 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { View } from 'react-native';
 import {
   getJsonSetting,
   getSetting,
@@ -773,8 +772,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
 
   return (
     <VaultContext.Provider value={value}>
-      {/* The app owns the full height; the bridge below must never share it. */}
-      <View style={{ flex: 1 }}>{children}</View>
+      {children}
       <Pbkdf2WebViewBridge />
     </VaultContext.Provider>
   );
