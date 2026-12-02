@@ -10,7 +10,12 @@ import {
   lastScheduledAt,
   nextScheduledAt,
 } from '../mobile/src/lib/folders/schedule';
-import { documentUriOf, folderTreeUriOf } from '../mobile/src/lib/folders/uri';
+import { describeFolderSyncResult } from '../mobile/src/lib/folders/describe';
+import {
+  documentUriOf,
+  fileNameOf,
+  folderTreeUriOf,
+} from '../mobile/src/lib/folders/uri';
 
 const at = (day: number, hour: number, minute = 0): number =>
   new Date(2026, 0, day, hour, minute, 0, 0).getTime();
@@ -69,6 +74,41 @@ describe('folder sync SAF uris', () => {
     expect(documentUriOf('file:///data/user/0/app/cache/a.jpg')).toBeNull();
     expect(folderTreeUriOf(`${authority}/document/primary%3ADCIM`)).toBeNull();
     expect(folderTreeUriOf('file:///data/user/0/app/cache/a.jpg')).toBeNull();
+  });
+
+  it('reads the real display name out of an encoded entry uri', () => {
+    const child = `${authority}/tree/primary%3ADCIM%2FCamera/document/primary%3ADCIM%2FCamera%2FIMG_1.jpg/`;
+    expect(fileNameOf(child)).toBe('IMG_1.jpg');
+    expect(fileNameOf(`${authority}/tree/primary%3ADCIM`)).toBe('DCIM');
+    expect(fileNameOf(`${authority}/tree/1234-ABCD%3ADownload`)).toBe('Download');
+    expect(fileNameOf('file:///data/user/0/app/cache/my%20file.pdf')).toBe('my file.pdf');
+  });
+});
+
+describe('folder sync result message', () => {
+  const base = { uploaded: 0, skipped: 0, failed: 0, tooLarge: 0, bytes: 0, failedName: null };
+
+  it('reports uploaded files instead of claiming the folder was empty', () => {
+    expect(describeFolderSyncResult({ ...base, uploaded: 3, bytes: 1572864 })).toBe(
+      '3 uploaded (1.5 MB)',
+    );
+  });
+
+  it('reports a run that had both new and already uploaded files', () => {
+    expect(describeFolderSyncResult({ ...base, uploaded: 2, skipped: 5, bytes: 2048 })).toBe(
+      '2 uploaded (2 KB) · 5 already uploaded',
+    );
+  });
+
+  it('reports failures next to the counts', () => {
+    expect(describeFolderSyncResult({ ...base, uploaded: 1, failed: 2, failedName: 'a.pdf' })).toBe(
+      '1 uploaded (0 B) · 2 failed (a.pdf)',
+    );
+  });
+
+  it('only says no files were found when the scan really found nothing', () => {
+    expect(describeFolderSyncResult(base)).toBe('No files found in the selected folder.');
+    expect(describeFolderSyncResult({ ...base, skipped: 4 })).toBe('4 already uploaded');
   });
 });
 

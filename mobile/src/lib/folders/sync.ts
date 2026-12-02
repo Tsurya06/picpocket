@@ -33,27 +33,6 @@ const randomId = (): string => {
   }
 };
 
-const formatBytes = (bytes: number): string => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-};
-
-/** One short line the card and the background task can both show. */
-export function describeFolderSyncResult(result: FolderSyncResult): string {
-  const parts: string[] = [];
-  if (result.uploaded > 0) parts.push(`${result.uploaded} uploaded (${formatBytes(result.bytes)})`);
-  if (result.skipped > 0) parts.push(`${result.skipped} already uploaded`);
-  if (result.failed > 0) {
-    parts.push(`${result.failed} failed${result.failedName ? ` (${result.failedName})` : ''}`);
-  }
-  if (result.tooLarge > 0) parts.push(`${result.tooLarge} over 100 MB skipped`);
-  // Scan found files but every one of them was already uploaded.
-  if (result.skipped > 0) return 'Everything in this folder is already uploaded.';
-  return 'No files found in the selected folder.';
-}
-
 export interface FolderSyncOptions {
   readonly channelId: string;
   readonly folderUri: string;

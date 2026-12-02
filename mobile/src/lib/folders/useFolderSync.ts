@@ -14,7 +14,8 @@ import {
   loadFolderSyncSettings,
   patchFolderSyncSettings,
 } from './settings';
-import { describeFolderSyncResult, syncFolder } from './sync';
+import { describeFolderSyncResult } from './describe';
+import { syncFolder } from './sync';
 import type { FolderSyncProgress, FolderSyncSettings } from './types';
 
 export interface FolderSyncController {

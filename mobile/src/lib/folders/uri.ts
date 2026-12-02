@@ -50,3 +50,25 @@ export const folderTreeUriOf = (uri: string): string | null => {
   const parts = splitContentUri(uri);
   return parts === null ? null : `${parts.origin}/tree/${parts.documentId}`;
 };
+
+const decode = (value: string): string => {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+};
+
+/**
+ * Real display name of a SAF entry. The uri only carries the encoded document
+ * id (`primary%3ADCIM%2FCamera%2FIMG_1.jpg`), which would otherwise be uploaded
+ * as the file name and shown in the card.
+ */
+export const fileNameOf = (uri: string): string | null => {
+  const parts = splitContentUri(uri);
+  const source = parts === null ? uri.replace(/\/+$/, '') : parts.documentId;
+  const decoded = decode(source);
+  // A folder uri ends in its document id: `tree/primary%3ADCIM` → `primary:DCIM`.
+  const leaf = decoded.slice(decoded.lastIndexOf('/') + 1).split(':').pop() ?? '';
+  return leaf.length > 0 ? leaf : null;
+};

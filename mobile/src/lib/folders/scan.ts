@@ -6,7 +6,7 @@
  */
 import { Directory, File } from 'expo-file-system';
 import { kindForFile, mimeForFile, shouldSkipName } from './classify';
-import { documentUriOf, folderTreeUriOf } from './uri';
+import { documentUriOf, fileNameOf, folderTreeUriOf } from './uri';
 import type { FolderFile, FolderScan } from './types';
 
 const MAX_FILES = 20_000;
@@ -121,7 +121,8 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
 
     for (const entry of entries) {
       if (files.length >= MAX_FILES) return;
-      const name = entry.name;
+      // The uri only carries the encoded document id, so read the real name from it.
+      const name = fileNameOf(entry.uri) ?? entry.name;
       if (shouldSkipName(name)) {
         skipped += 1;
         continue;
@@ -161,7 +162,7 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
   abortIfNeeded(options.signal, 'Folder scan cancelled.');
 
   return {
-    rootName: root.name || 'Folder',
+    rootName: fileNameOf(root.uri) ?? (root.name || 'Folder'),
     files,
     totalBytes: files.reduce((sum, entry) => sum + entry.size, 0),
     skipped,

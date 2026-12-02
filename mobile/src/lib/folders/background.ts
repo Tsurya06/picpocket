@@ -17,7 +17,8 @@ import {
 } from '../background/worker';
 import { isFolderSyncDue } from './schedule';
 import { loadFolderSyncSettings, patchFolderSyncSettings } from './settings';
-import { describeFolderSyncResult, syncFolder } from './sync';
+import { describeFolderSyncResult } from './describe';
+import { syncFolder } from './sync';
 import type { FolderSyncSettings } from './types';
 
 export const FOLDER_SYNC_TASK = 'picpocket-folder-sync';
