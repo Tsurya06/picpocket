@@ -34,7 +34,8 @@
         {
           "photosPermission": "PicPocket needs access to your photos so it can encrypt and upload the ones you pick."
         }
-      ]
+      ],
+      "expo-background-task"
     ]
   }
 }

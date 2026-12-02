@@ -24,6 +24,7 @@ import { usePhotoTimeline } from '../../hooks/usePhotoTimeline';
 import { ChannelVaultBanner } from '../../components/ChannelVaultBanner';
 import { ChannelPickerModal } from '../../components/ChannelPickerModal';
 import { DateFilter } from '../../components/DateFilter';
+import { FolderSyncCard } from '../../components/FolderSyncCard';
 import { TopBar } from '../../components/TopBar';
 import { deleteMediaItems } from '../../lib/media/deletion';
 import type { DeleteProgress } from '../../lib/media/deleteRunner';
@@ -585,6 +586,12 @@ export default function PhotosScreen(): JSX.Element {
 
             {error ? <Notice tone="error">{error}</Notice> : null}
             {note ? <Notice tone="success">{note}</Notice> : null}
+
+            <FolderSyncCard
+              channelId={channel?.id ?? null}
+              encrypt={encryptUploads}
+              onSynced={() => void timeline.reload()}
+            />
 
             <ChannelVaultBanner
               channels={vaults.lockedIds.map((id) => ({

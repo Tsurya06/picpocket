@@ -10,6 +10,16 @@ export interface WhatsAppFileRow {
   readonly messageId?: number;
 }
 
+export interface FolderFileRow {
+  readonly path: string;
+  readonly signature: string;
+  readonly kind: string;
+  readonly size: number;
+  readonly modifiedAt: number;
+  readonly messageId?: number;
+  readonly uploadedAt: number;
+}
+
 export interface BackupRow {
   readonly dbSignature: string | null;
   readonly dbName: string | null;
@@ -37,6 +47,18 @@ const open = async (): Promise<SQLite.SQLiteDatabase> => {
         lastModified INTEGER NOT NULL,
         messageId INTEGER,
         PRIMARY KEY (channelId, path)
+      );
+      CREATE TABLE IF NOT EXISTS folder_files (
+        folderUri TEXT NOT NULL,
+        channelId TEXT NOT NULL,
+        path TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        modifiedAt INTEGER NOT NULL,
+        messageId INTEGER,
+        uploadedAt INTEGER NOT NULL,
+        PRIMARY KEY (folderUri, channelId, path)
       );
       CREATE TABLE IF NOT EXISTS channel_keys (
         channelId TEXT PRIMARY KEY NOT NULL,
@@ -164,6 +186,7 @@ export async function resetAllData(): Promise<void> {
   await db.execAsync(`
     DELETE FROM settings;
     DELETE FROM whatsapp_files;
+    DELETE FROM folder_files;
     DELETE FROM channel_keys;
     DELETE FROM whatsapp_backups;
     DELETE FROM timeline_cache;
@@ -214,6 +237,63 @@ export async function putWhatsAppFile(
 export async function deleteWhatsAppFiles(channelId: string): Promise<void> {
   const db = await open();
   await db.runAsync('DELETE FROM whatsapp_files WHERE channelId = ?', channelId);
+}
+
+export async function listFolderFiles(
+  folderUri: string,
+  channelId: string,
+): Promise<FolderFileRow[]> {
+  const db = await open();
+  const rows = await db.getAllAsync<{
+    path: string;
+    signature: string;
+    kind: string;
+    size: number;
+    modifiedAt: number;
+    messageId: number | null;
+    uploadedAt: number;
+  }>('SELECT * FROM folder_files WHERE folderUri = ? AND channelId = ?', folderUri, channelId);
+  return rows.map((row) => ({
+    path: row.path,
+    signature: row.signature,
+    kind: row.kind,
+    size: row.size,
+    modifiedAt: row.modifiedAt,
+    ...(row.messageId !== null ? { messageId: row.messageId } : {}),
+    uploadedAt: row.uploadedAt,
+  }));
+}
+
+export async function putFolderFile(
+  folderUri: string,
+  channelId: string,
+  row: FolderFileRow,
+): Promise<void> {
+  const db = await open();
+  await db.runAsync(
+    `INSERT INTO folder_files
+       (folderUri, channelId, path, signature, kind, size, modifiedAt, messageId, uploadedAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(folderUri, channelId, path) DO UPDATE SET
+       signature = excluded.signature, kind = excluded.kind, size = excluded.size,
+       modifiedAt = excluded.modifiedAt, messageId = excluded.messageId,
+       uploadedAt = excluded.uploadedAt`,
+    folderUri,
+    channelId,
+    row.path,
+    row.signature,
+    row.kind,
+    row.size,
+    row.modifiedAt,
+    row.messageId ?? null,
+    row.uploadedAt,
+  );
+}
+
+/** Forgets one folder's index, so the next sync uploads everything again. */
+export async function clearFolderFiles(folderUri: string): Promise<void> {
+  const db = await open();
+  await db.runAsync('DELETE FROM folder_files WHERE folderUri = ?', folderUri);
 }
 
 export async function getBackupRow(channelId: string): Promise<BackupRow | null> {

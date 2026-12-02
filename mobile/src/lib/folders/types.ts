@@ -1,0 +1,55 @@
+import type { File } from 'expo-file-system';
+import type { FolderFileKind } from './classify';
+import type { FolderSchedule } from './schedule';
+
+export interface FolderFile {
+  readonly file: File;
+  readonly name: string;
+  /** Path inside the picked folder, e.g. `Camera/IMG_0042.jpg`. */
+  readonly path: string;
+  readonly size: number;
+  readonly kind: FolderFileKind;
+  readonly mime: string;
+  readonly signature: string;
+  readonly modifiedAt: number;
+}
+
+export interface FolderScan {
+  readonly rootName: string;
+  readonly files: readonly FolderFile[];
+  readonly totalBytes: number;
+  readonly skipped: number;
+  readonly tooLarge: number;
+}
+
+export interface FolderSyncSettings {
+  readonly folder: { readonly uri: string; readonly name: string } | null;
+  readonly autoSync: boolean;
+  readonly schedule: FolderSchedule;
+  readonly weekday: number;
+  readonly time: string;
+  readonly lastSyncAt: number | null;
+  /** When automatic sync was switched on; older slots are not caught up. */
+  readonly autoSyncSince: number | null;
+  readonly lastNote: string | null;
+  /** Set once a background attempt has run, so the card can explain itself. */
+  readonly lastBackgroundAt: number | null;
+}
+
+export interface FolderSyncProgress {
+  readonly phase: 'scanning' | 'uploading';
+  readonly done: number;
+  readonly total: number;
+  readonly currentName: string;
+  /** 0..1 of the current file. */
+  readonly fraction: number;
+}
+
+export interface FolderSyncResult {
+  readonly uploaded: number;
+  readonly skipped: number;
+  readonly failed: number;
+  readonly tooLarge: number;
+  readonly bytes: number;
+  readonly failedName: string | null;
+}
