@@ -37,6 +37,7 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
   const {
     settings,
     busy,
+    checking,
     progress,
     error,
     notice,
@@ -48,6 +49,7 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
     setWeekday,
     setTime,
     syncNow,
+    checkNow,
     stop,
   } = useFolderSync({ channelId, encrypt, onSynced });
 
@@ -103,7 +105,7 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
       </Pressable>
 
       {progress ? <ProgressBar fraction={progressFraction} label={progressLabel} /> : null}
-      {!busy && !open && settings.lastNote ? (
+      {!busy && !checking && !open && settings.lastNote ? (
         <Text style={[styles.path, { color: palette.muted }]} numberOfLines={2}>
           {settings.lastNote}
         </Text>
@@ -187,8 +189,16 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
                   label={busy ? 'Syncing…' : 'Sync now'}
                   small={!busy}
                   busy={busy}
-                  disabled={!channelId}
+                  disabled={!channelId || checking}
                   onPress={syncNow}
+                />
+                <Button
+                  label={checking ? 'Checking…' : 'Check folder'}
+                  small
+                  variant="secondary"
+                  busy={checking}
+                  disabled={busy}
+                  onPress={checkNow}
                 />
                 {busy ? <Button label="Stop" small variant="danger" onPress={stop} /> : null}
               </Row>

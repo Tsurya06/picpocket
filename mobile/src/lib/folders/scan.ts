@@ -1,8 +1,12 @@
 /**
  * Walks any folder the user picked (Camera, Download, DCIM …) through Android's
  * Storage Access Framework, the same way the WhatsApp backup walks its folder.
- * `list()` already returns each file's size, so a large folder is read without a
- * round trip per file.
+ * `list()` already returns each file's size, so a large folder is read without
+ * a round trip per file.
+ *
+ * The scan also counts what it saw (`entries`, `directories`, `unreadable`), so
+ * an empty run can say whether the folder was really empty or whether entries
+ * could not be read.
  */
 import { Directory, File } from 'expo-file-system';
 import { kindForFile, mimeForFile, shouldSkipName } from './classify';
@@ -65,6 +69,8 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
   let skipped = 0;
   let tooLarge = 0;
   let directories = 0;
+  let entries = 0;
+  let unreadable = 0;
   let sinceYield = 0;
 
   const addFile = async (file: File, name: string, prefix: string): Promise<void> => {
@@ -96,18 +102,19 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
     }
   };
 
-  const walk = async (directory: Directory, prefix: string, depth: number): Promise<void> => {
-    if (depth > MAX_DEPTH || files.length >= MAX_FILES) return;
+  /** False when the folder could not be read at all (missing permission, loop). */
+  const walk = async (directory: Directory, prefix: string, depth: number): Promise<boolean> => {
+    if (depth > MAX_DEPTH || files.length >= MAX_FILES) return true;
     abortIfNeeded(options.signal, 'Folder scan cancelled.');
 
     const key = directory.uri.replace(/\/+$/, '');
-    if (visited.has(key)) return;
+    if (visited.has(key)) return false;
     visited.add(key);
     directories += 1;
 
-    let entries: (Directory | File)[];
+    let items: (Directory | File)[];
     try {
-      entries = directory.list();
+      items = directory.list();
     } catch (error) {
       if (depth === 0) {
         throw new Error(
@@ -115,12 +122,12 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
         );
       }
       void error;
-      skipped += 1;
-      return;
+      return false;
     }
 
-    for (const entry of entries) {
-      if (files.length >= MAX_FILES) return;
+    for (const entry of items) {
+      if (files.length >= MAX_FILES) return true;
+      entries += 1;
       // The uri only carries the encoded document id, so read the real name from it.
       const name = fileNameOf(entry.uri) ?? entry.name;
       if (shouldSkipName(name)) {
@@ -149,23 +156,49 @@ export async function scanFolder(root: Directory, options: FolderScanOptions = {
 
       const folderUri = folderTreeUriOf(entry.uri);
       if (folderUri === null) {
-        skipped += 1;
+        unreadable += 1;
         continue;
       }
-      await walk(new Directory(folderUri), `${prefix}${name}/`, depth + 1);
+      const listed = await walk(new Directory(folderUri), `${prefix}${name}/`, depth + 1);
+      if (!listed) unreadable += 1;
     }
 
     options.onProgress?.({ files: files.length, directories, path: prefix });
+    return true;
   };
 
   await walk(root, '', 0);
   abortIfNeeded(options.signal, 'Folder scan cancelled.');
 
-  return {
+  const scan: FolderScan = {
     rootName: fileNameOf(root.uri) ?? (root.name || 'Folder'),
     files,
     totalBytes: files.reduce((sum, entry) => sum + entry.size, 0),
     skipped,
     tooLarge,
+    directories,
+    entries,
+    unreadable,
   };
+
+  console.log('[folder-sync] scan', {
+    root: scan.rootName,
+    entries,
+    directories,
+    files: files.length,
+    skipped,
+    tooLarge,
+    unreadable,
+    sample: files.slice(0, 5).map((entry) => entry.path),
+  });
+
+  return scan;
+}
+
+/** Scan only, without uploading: used by the card's folder check. */
+export async function checkFolder(
+  folderUri: string,
+  options: FolderScanOptions = {},
+): Promise<FolderScan> {
+  return scanFolder(new Directory(folderUri), options);
 }

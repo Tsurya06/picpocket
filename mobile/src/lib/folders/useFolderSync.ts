@@ -14,13 +14,15 @@ import {
   loadFolderSyncSettings,
   patchFolderSyncSettings,
 } from './settings';
-import { describeFolderSyncResult } from './describe';
+import { describeFolderScan, describeFolderSyncResult } from './describe';
+import { checkFolder } from './scan';
 import { syncFolder } from './sync';
 import type { FolderSyncProgress, FolderSyncSettings } from './types';
 
 export interface FolderSyncController {
   readonly settings: FolderSyncSettings;
   readonly busy: boolean;
+  readonly checking: boolean;
   readonly progress: FolderSyncProgress | null;
   readonly error: string | null;
   readonly notice: string | null;
@@ -32,6 +34,7 @@ export interface FolderSyncController {
   setWeekday: (weekday: number) => Promise<void>;
   setTime: (time: string) => Promise<void>;
   syncNow: () => void;
+  checkNow: () => void;
   stop: () => void;
 }
 
@@ -49,6 +52,7 @@ export function useFolderSync(options: {
   const [settings, setSettings] = useState<FolderSyncSettings>(DEFAULT_FOLDER_SYNC_SETTINGS);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
   const [progress, setProgress] = useState<FolderSyncProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -219,6 +223,38 @@ export function useFolderSync(options: {
     void run();
   }, [run]);
 
+  /** Scan the folder and report what was seen, without uploading anything. */
+  const checkNow = useCallback((): void => {
+    const current = settingsRef.current;
+    if (!current.folder) return;
+    void (async () => {
+      setChecking(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const scan = await checkFolder(current.folder?.uri ?? '', {
+          onProgress: (progress) =>
+            setProgress({
+              phase: 'scanning',
+              done: progress.files,
+              total: 0,
+              currentName: progress.path,
+              fraction: 0,
+            }),
+        });
+        const note = describeFolderScan(scan);
+        const next = await patchFolderSyncSettings({ lastNote: note });
+        setSettings(next);
+        setNotice(note);
+      } catch (failure) {
+        setError(describe(failure));
+      } finally {
+        setProgress(null);
+        setChecking(false);
+      }
+    })();
+  }, []);
+
   const stop = useCallback((): void => {
     abortRef.current?.abort();
   }, []);
@@ -231,6 +267,7 @@ export function useFolderSync(options: {
   return {
     settings,
     busy,
+    checking,
     progress,
     error,
     notice,
@@ -242,6 +279,7 @@ export function useFolderSync(options: {
     setWeekday,
     setTime,
     syncNow,
+    checkNow,
     stop,
   };
 }

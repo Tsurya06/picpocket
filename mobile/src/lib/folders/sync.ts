@@ -184,5 +184,16 @@ export async function syncFolder(options: FolderSyncOptions): Promise<FolderSync
     if (index + 1 < pending.length) await sleep(PAUSE_BETWEEN_UPLOADS_MS);
   }
 
-  return { uploaded, skipped, failed, tooLarge: scan.tooLarge, bytes, failedName };
+  return {
+    uploaded,
+    skipped,
+    failed,
+    tooLarge: scan.tooLarge,
+    bytes,
+    failedName,
+    found: scan.files.length,
+    directories: scan.directories,
+    entries: scan.entries,
+    unreadable: scan.unreadable,
+  };
 }

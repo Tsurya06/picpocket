@@ -20,6 +20,12 @@ export interface FolderScan {
   readonly totalBytes: number;
   readonly skipped: number;
   readonly tooLarge: number;
+  /** Folders that were listed, including the picked one. */
+  readonly directories: number;
+  /** Entries the provider handed back, before any filter. */
+  readonly entries: number;
+  /** Entries that looked like folders but could not be listed. */
+  readonly unreadable: number;
 }
 
 export interface FolderSyncSettings {
@@ -52,4 +58,9 @@ export interface FolderSyncResult {
   readonly tooLarge: number;
   readonly bytes: number;
   readonly failedName: string | null;
+  /** What the scan itself saw, so an empty run can explain itself. */
+  readonly found: number;
+  readonly directories: number;
+  readonly entries: number;
+  readonly unreadable: number;
 }

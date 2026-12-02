@@ -10,7 +10,10 @@ import {
   lastScheduledAt,
   nextScheduledAt,
 } from '../mobile/src/lib/folders/schedule';
-import { describeFolderSyncResult } from '../mobile/src/lib/folders/describe';
+import {
+  describeFolderScan,
+  describeFolderSyncResult,
+} from '../mobile/src/lib/folders/describe';
 import {
   documentUriOf,
   fileNameOf,
@@ -69,11 +72,17 @@ describe('folder sync SAF uris', () => {
     expect(documentUriOf(child)).toBe(`${authority}/document/primary%3ADCIM%2FScreenshots`);
   });
 
-  it('leaves uris that are not tree children alone', () => {
+  it('leaves what is not a folder entry alone', () => {
     expect(documentUriOf(`${authority}/tree/primary%3ADCIM`)).toBeNull();
     expect(documentUriOf('file:///data/user/0/app/cache/a.jpg')).toBeNull();
-    expect(folderTreeUriOf(`${authority}/document/primary%3ADCIM`)).toBeNull();
+    expect(folderTreeUriOf(`${authority}/tree/primary%3ADCIM`)).toBeNull();
     expect(folderTreeUriOf('file:///data/user/0/app/cache/a.jpg')).toBeNull();
+  });
+
+  it('builds both forms when a provider lists children without the tree part', () => {
+    const child = `${authority}/document/primary%3ADCIM%2FIMG_1.jpg`;
+    expect(documentUriOf(child)).toBe(child);
+    expect(folderTreeUriOf(child)).toBe(`${authority}/tree/primary%3ADCIM%2FIMG_1.jpg`);
   });
 
   it('reads the real display name out of an encoded entry uri', () => {
@@ -86,29 +95,80 @@ describe('folder sync SAF uris', () => {
 });
 
 describe('folder sync result message', () => {
-  const base = { uploaded: 0, skipped: 0, failed: 0, tooLarge: 0, bytes: 0, failedName: null };
+  const base = {
+    uploaded: 0,
+    skipped: 0,
+    failed: 0,
+    tooLarge: 0,
+    bytes: 0,
+    failedName: null,
+    found: 0,
+    directories: 1,
+    entries: 0,
+    unreadable: 0,
+  };
 
   it('reports uploaded files instead of claiming the folder was empty', () => {
-    expect(describeFolderSyncResult({ ...base, uploaded: 3, bytes: 1572864 })).toBe(
-      '3 uploaded (1.5 MB)',
+    expect(describeFolderSyncResult({ ...base, found: 3, uploaded: 3, bytes: 1572864 })).toBe(
+      'Found 3 files · 3 uploaded (1.5 MB)',
     );
   });
 
   it('reports a run that had both new and already uploaded files', () => {
-    expect(describeFolderSyncResult({ ...base, uploaded: 2, skipped: 5, bytes: 2048 })).toBe(
-      '2 uploaded (2 KB) · 5 already uploaded',
-    );
+    expect(
+      describeFolderSyncResult({ ...base, found: 7, uploaded: 2, skipped: 5, bytes: 2048 }),
+    ).toBe('Found 7 files · 2 uploaded (2 KB) · 5 already uploaded');
   });
 
   it('reports failures next to the counts', () => {
-    expect(describeFolderSyncResult({ ...base, uploaded: 1, failed: 2, failedName: 'a.pdf' })).toBe(
-      '1 uploaded (0 B) · 2 failed (a.pdf)',
-    );
+    expect(
+      describeFolderSyncResult({ ...base, found: 3, uploaded: 1, failed: 2, failedName: 'a.pdf' }),
+    ).toBe('Found 3 files · 1 uploaded (0 B) · 2 failed (a.pdf)');
   });
 
   it('only says no files were found when the scan really found nothing', () => {
     expect(describeFolderSyncResult(base)).toBe('No files found in the selected folder.');
-    expect(describeFolderSyncResult({ ...base, skipped: 4 })).toBe('4 already uploaded');
+  });
+
+  it('says the folder was listed when entries were there but unreadable', () => {
+    expect(describeFolderSyncResult({ ...base, entries: 137, unreadable: 137 })).toBe(
+      'No files found — the folder listed 137 items, but none could be read as files.',
+    );
+  });
+});
+
+describe('folder check message', () => {
+  const base = {
+    rootName: 'Camera',
+    files: [],
+    totalBytes: 0,
+    skipped: 0,
+    tooLarge: 0,
+    directories: 1,
+    entries: 0,
+    unreadable: 0,
+  };
+
+  it('reports what the scan alone saw', () => {
+    expect(describeFolderScan(base)).toBe(
+      'Folder check: no files found (checked 1 folder, 0 items).',
+    );
+  });
+
+  it('shows the counts when files were found', () => {
+    const file = {
+      file: {} as never,
+      name: 'IMG_1.jpg',
+      path: 'IMG_1.jpg',
+      size: 1536,
+      kind: 'photo' as const,
+      mime: 'image/jpeg',
+      signature: '1536:0',
+      modifiedAt: 0,
+    };
+    expect(
+      describeFolderScan({ ...base, files: [file, file], totalBytes: 3072, directories: 3 }),
+    ).toBe('Folder check: 2 files (3 KB) found in 3 folders.');
   });
 });
 

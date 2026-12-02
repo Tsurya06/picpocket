@@ -39,15 +39,26 @@ const splitContentUri = (uri: string): ContentUriParts | null => {
   return { origin: trimmed.slice(0, treeIndex), documentId };
 };
 
+/** Some providers list children without the tree in front: `content://…/document/<id>`. */
+const splitDocumentUri = (uri: string): ContentUriParts | null => {
+  if (!uri.startsWith(SCHEME)) return null;
+  const trimmed = uri.replace(/\/+$/, '');
+  const documentIndex = trimmed.lastIndexOf(DOCUMENT_SEGMENT);
+  if (documentIndex < SCHEME.length || trimmed.indexOf(TREE_SEGMENT, SCHEME.length) >= 0) return null;
+  const documentId = trimmed.slice(documentIndex + DOCUMENT_SEGMENT.length);
+  if (documentId.length === 0) return null;
+  return { origin: trimmed.slice(0, documentIndex), documentId };
+};
+
 /** `content://…/document/<id>` — one real file or folder, no tree in front. */
 export const documentUriOf = (uri: string): string | null => {
-  const parts = splitContentUri(uri);
+  const parts = splitContentUri(uri) ?? splitDocumentUri(uri);
   return parts === null ? null : `${parts.origin}/document/${parts.documentId}`;
 };
 
 /** `content://…/tree/<id>` — a folder address whose children `list()` can read. */
 export const folderTreeUriOf = (uri: string): string | null => {
-  const parts = splitContentUri(uri);
+  const parts = splitContentUri(uri) ?? splitDocumentUri(uri);
   return parts === null ? null : `${parts.origin}/tree/${parts.documentId}`;
 };
 
