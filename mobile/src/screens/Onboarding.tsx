@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -72,8 +73,14 @@ export function Onboarding(): React.JSX.Element {
   /** The same failure is stored in the provider and rethrown here; show it once. */
   const shownError = error ?? localError;
 
+  // A submit that shows a loader should not leave the keyboard covering it.
+  useEffect(() => {
+    if (busy) Keyboard.dismiss();
+  }, [busy]);
+
   const run = async (action: () => Promise<void>): Promise<void> => {
     setLocalError(null);
+    Keyboard.dismiss();
     try {
       await action();
     } catch (failure) {
@@ -85,7 +92,6 @@ export function Onboarding(): React.JSX.Element {
     value: string,
     onChange: (next: string) => void,
     placeholder: string,
-    autoFocus = false,
   ): React.JSX.Element => (
     <View style={styles.secretRow}>
       <TextInput
@@ -97,7 +103,6 @@ export function Onboarding(): React.JSX.Element {
         placeholderTextColor={palette.muted}
         autoCapitalize="none"
         autoCorrect={false}
-        autoFocus={autoFocus}
       />
       <Pressable
         accessibilityRole="button"
@@ -167,7 +172,6 @@ export function Onboarding(): React.JSX.Element {
                   passphrase,
                   setPassphrase,
                   hasVault ? 'Your passphrase' : 'At least 8 characters',
-                  true,
                 )}
                 <Button
                   label={
@@ -394,7 +398,6 @@ export function Onboarding(): React.JSX.Element {
                       placeholder="12345"
                       placeholderTextColor={palette.muted}
                       maxLength={10}
-                      autoFocus
                     />
                     <Button
                       label="Continue"
@@ -427,7 +430,7 @@ export function Onboarding(): React.JSX.Element {
                   {shownError ? <Notice tone="error">{shownError}</Notice> : null}
                   <View style={styles.form}>
                     <Label>Telegram password</Label>
-                    {secretField(password, setPassword, 'Cloud password', true)}
+                    {secretField(password, setPassword, 'Cloud password')}
                     <Button
                       label="Sign in"
                       icon={<Feather name="arrow-right" size={17} color={palette.accentInk} />}
