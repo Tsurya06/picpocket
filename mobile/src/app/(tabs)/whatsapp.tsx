@@ -19,6 +19,9 @@ import type {
 } from '../../lib/whatsapp/types';
 import { hasAnyMedia } from '../../lib/whatsapp/types';
 import { isSyncDue } from '../../lib/schedule';
+import { getSetting } from '../../lib/db';
+import { WHATSAPP_LAST_NOTE_KEY } from '../../lib/whatsapp/background';
+import { triggerBackgroundWorkerNow } from '../../lib/background/worker';
 import { Button, Card, Label, Notice, ProgressBar, Screen, Toggle } from '../../ui';
 import { radius, space, useStyles, useTheme, type Palette } from '../../theme';
 
@@ -65,12 +68,19 @@ export default function WhatsAppScreen(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [timeDraft, setTimeDraft] = useState(scheduleTime);
+  const [lastAutoNote, setLastAutoNote] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const runningRef = useRef(false);
   const autoRanRef = useRef(false);
 
   useEffect(() => setTimeDraft(scheduleTime), [scheduleTime]);
+
+  useEffect(() => {
+    void getSetting(WHATSAPP_LAST_NOTE_KEY)
+      .then((saved) => setLastAutoNote(saved))
+      .catch(() => undefined);
+  }, []);
 
   const pickFolder = async (): Promise<void> => {
     setBusy('pick');
@@ -325,7 +335,7 @@ export default function WhatsAppScreen(): JSX.Element {
 
         <Card
           title="Automatic backup"
-          subtitle="Only runs while the app is open — a phone app cannot wake itself at 3 AM."
+          subtitle="Checks at the chosen time while the app is open, and Android wakes the same worker in the background in a development or production build."
         >
           <Toggle
             label="Daily check when the app opens"
@@ -333,6 +343,7 @@ export default function WhatsAppScreen(): JSX.Element {
             value={autoSync}
             onValueChange={(next) => void setAutoSync(next)}
           />
+          {lastAutoNote ? <Text style={styles.path}>{lastAutoNote}</Text> : null}
           <View style={styles.timeRow}>
             <View style={styles.timeInputWrap}>
               <Label>Check after (HH:MM)</Label>
@@ -350,6 +361,22 @@ export default function WhatsAppScreen(): JSX.Element {
               {lastSyncAt ? `Last backup: ${new Date(lastSyncAt).toLocaleString()}` : 'Never backed up yet'}
             </Text>
           </View>
+          {__DEV__ ? (
+            <Button
+              label="Test background run now"
+              variant="ghost"
+              small
+              onPress={() =>
+                void triggerBackgroundWorkerNow().then((ran) =>
+                  setNote(
+                    ran
+                      ? 'Background worker invoked. Check the note above and the channel.'
+                      : 'Background test needs a development build with background tasks enabled.',
+                  ),
+                )
+              }
+            />
+          ) : null}
         </Card>
 
         <Card title="Run a backup" subtitle="Uploads the chat database plus the media types you enabled.">

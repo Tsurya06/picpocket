@@ -27,9 +27,29 @@ the folder picker uses the Storage Access Framework.
 - `src/lib/whatsapp/` — SAF folder scan, upload plan, manifest, restore.
 - `src/lib/db.ts` — SQLite: settings, WhatsApp file index, backup bookkeeping.
 
+## Background sync (development build)
+
+Both the WhatsApp backup and the Photos-tab folder sync are registered with
+Android's WorkManager through `expo-background-task`, so the chosen daily or
+weekly time can be honoured while the app is closed. That needs a development or
+production build — Expo Go does not run the worker reliably.
+
+```bash
+cd mobile
+npx expo run:android        # builds + installs on a USB-connected phone
+# or, cloud build:
+npx eas-cli@latest build --profile development --platform android
+```
+
+The system picks the exact moment (minimum ~15 minutes apart, later when the
+battery is low), so a 03:00 schedule can run later. Uploads need the vault
+unlocked: a background run that starts locked leaves a note on the WhatsApp tab
+and the next unlocked app open catches up. In a debug build the WhatsApp tab has
+a **Test background run now** button.
+
 ## Known limits
 
-- Automatic backup runs when the app opens, not in the background.
 - Restore writes the `.crypt` database back to WhatsApp's `Databases` folder; it
   does not copy media back into WhatsApp's media folders.
 - The Telegram session is sealed with the vault key and kept in SQLite.
+- Folder sync skips files above 100 MB (they cannot be sealed in memory).

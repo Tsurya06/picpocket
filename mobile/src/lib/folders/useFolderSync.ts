@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import { Directory } from 'expo-file-system';
 import { useVault } from '../../state/VaultProvider';
-import { setBackgroundSyncEnabled } from './background';
+import { setFolderSyncBackgroundEnabled } from './background';
 import { isFolderSyncDue, nextScheduledAt, type FolderSchedule } from './schedule';
 import {
   DEFAULT_FOLDER_SYNC_SETTINGS,
@@ -177,7 +177,7 @@ export function useFolderSync(options: {
     setSettings(next);
     setProgress(null);
     setNotice(null);
-    await setBackgroundSyncEnabled(false);
+    await setFolderSyncBackgroundEnabled(false);
   }, []);
 
   const setAutoSync = useCallback(async (enabled: boolean): Promise<void> => {
@@ -188,10 +188,10 @@ export function useFolderSync(options: {
     });
     setSettings(next);
     if (!enabled) {
-      await setBackgroundSyncEnabled(false);
+      await setFolderSyncBackgroundEnabled(false);
       return;
     }
-    const scheduled = await setBackgroundSyncEnabled(true);
+    const scheduled = await setFolderSyncBackgroundEnabled(true);
     if (!scheduled) {
       setError(
         'Android background wake-ups are not available in this build, so automatic sync will only run while the app is open.',

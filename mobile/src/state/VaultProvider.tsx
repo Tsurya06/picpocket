@@ -38,6 +38,7 @@ import {
   type WhatsAppMediaSelection,
 } from '../lib/whatsapp/types';
 import { DEFAULT_SYNC_TIME, normalizeSyncTime } from '../lib/schedule';
+import { setWhatsAppBackgroundSyncEnabled } from '../lib/whatsapp/background';
 
 export type Stage = 'loading' | 'unlock' | 'login' | 'ready';
 
@@ -242,7 +243,11 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     setMediaState(
       normalizeMediaSelection(await readOr(() => getJsonSetting('media'), null)),
     );
-    setAutoSyncState((await readOr(() => getSetting('autoSync'), '0')) === '1');
+    const autoSyncSaved = (await readOr(() => getSetting('autoSync'), '0')) === '1';
+    setAutoSyncState(autoSyncSaved);
+    // Registered tasks survive restarts, but a fresh install or a cleared
+    // registration must be brought back when automatic backup is on.
+    if (autoSyncSaved) void setWhatsAppBackgroundSyncEnabled(true);
     setScheduleTimeState(
       normalizeSyncTime(
         (await readOr(() => getSetting('syncTime'), DEFAULT_SYNC_TIME)) ?? DEFAULT_SYNC_TIME,
@@ -682,6 +687,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const setAutoSync = useCallback(async (enabled: boolean): Promise<void> => {
     setAutoSyncState(enabled);
     await setSetting('autoSync', enabled ? '1' : '0');
+    await setWhatsAppBackgroundSyncEnabled(enabled);
   }, []);
 
   const setScheduleTime = useCallback(async (time: string): Promise<void> => {

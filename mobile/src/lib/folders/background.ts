@@ -1,7 +1,6 @@
 /**
- * Android background runs for folder sync (WorkManager through
- * expo-background-task). The system decides the exact moment, so this worker
- * only checks "is a scheduled run due?" and then uploads.
+ * Android background runs for folder sync. The system decides the exact
+ * moment, so this worker only checks "is a scheduled run due?" and then uploads.
  *
  * The Telegram session and the vault are sealed with the passphrase, so a run
  * can only upload while the vault is unlocked in memory. If Android started a
@@ -10,31 +9,18 @@
  */
 import { getJsonSetting, getSetting } from '../db';
 import { vault } from '../crypto/vault';
-import { telegramService } from './../telegram/service';
+import { telegramService } from '../telegram/service';
+import {
+  backgroundSupported,
+  defineBackgroundTask,
+  setBackgroundTaskEnabled,
+} from '../background/worker';
 import { isFolderSyncDue } from './schedule';
 import { loadFolderSyncSettings, patchFolderSyncSettings } from './settings';
 import { describeFolderSyncResult, syncFolder } from './sync';
 import type { FolderSyncSettings } from './types';
 
 export const FOLDER_SYNC_TASK = 'picpocket-folder-sync';
-
-type BackgroundModules = {
-  readonly BackgroundTask: typeof import('expo-background-task');
-  readonly TaskManager: typeof import('expo-task-manager');
-};
-
-/** Expo Go bundles both; a build without them must not crash the app. */
-const loadBackgroundModules = (): BackgroundModules | null => {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const TaskManager = require('expo-task-manager') as typeof import('expo-task-manager');
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const BackgroundTask = require('expo-background-task') as typeof import('expo-background-task');
-    return { BackgroundTask, TaskManager };
-  } catch {
-    return null;
-  }
-};
 
 const channelIdFor = async (): Promise<string | null> => {
   try {
@@ -56,7 +42,7 @@ const isDue = (settings: FolderSyncSettings): boolean =>
     autoSyncSince: settings.autoSyncSince,
   });
 
-async function runBackgroundSync(): Promise<'success' | 'failed'> {
+async function runFolderBackgroundSync(): Promise<'success' | 'failed'> {
   const settings = await loadFolderSyncSettings();
   if (!settings.folder || !settings.autoSync || !isDue(settings)) return 'success';
 
@@ -99,50 +85,17 @@ async function runBackgroundSync(): Promise<'success' | 'failed'> {
   }
 }
 
-let defined = false;
-
 /** Must run in the global scope, before Expo Router mounts. */
 export function defineFolderSyncBackgroundTask(): void {
-  if (defined) return;
-  const modules = loadBackgroundModules();
-  if (!modules) return;
-  try {
-    modules.TaskManager.defineTask(FOLDER_SYNC_TASK, async () => {
-      try {
-        const outcome = await runBackgroundSync();
-        return outcome === 'success'
-          ? modules.BackgroundTask.BackgroundTaskResult.Success
-          : modules.BackgroundTask.BackgroundTaskResult.Failed;
-      } catch {
-        return modules.BackgroundTask.BackgroundTaskResult.Failed;
-      }
-    });
-    defined = true;
-  } catch {
-    // A build without the native module keeps working in the foreground.
-  }
+  defineBackgroundTask(FOLDER_SYNC_TASK, runFolderBackgroundSync);
 }
 
-/** Returns false when this build cannot schedule background work at all. */
-export async function setBackgroundSyncEnabled(enabled: boolean): Promise<boolean> {
-  const modules = loadBackgroundModules();
-  if (!modules) return false;
-  try {
-    if (!enabled) {
-      await modules.BackgroundTask.unregisterTaskAsync(FOLDER_SYNC_TASK);
-      return true;
-    }
-    defineFolderSyncBackgroundTask();
-    // The real schedule (time / weekday) is checked inside the worker; this is
-    // only how often Android is allowed to wake it.
-    await modules.BackgroundTask.registerTaskAsync(FOLDER_SYNC_TASK, { minimumInterval: 60 });
-    return true;
-  } catch {
-    return false;
-  }
+export async function setFolderSyncBackgroundEnabled(enabled: boolean): Promise<boolean> {
+  defineFolderSyncBackgroundTask();
+  return setBackgroundTaskEnabled(FOLDER_SYNC_TASK, enabled);
 }
 
 /** True when the app can currently be woken up by Android to keep syncing. */
 export function backgroundSyncSupported(): boolean {
-  return loadBackgroundModules() !== null;
+  return backgroundSupported();
 }
