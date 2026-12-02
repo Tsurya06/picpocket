@@ -1,13 +1,16 @@
 /**
- * Full screen photo/video/file viewer, modelled on the web lightbox: swipe-free
- * arrows, save original, delete from the channel, download progress.
+ * Full screen photo/video/file viewer, modelled on the web lightbox: swipe to
+ * move between items, arrows, pinch or double-tap zoom, save original, delete
+ * from the channel, download progress.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   Image,
   Modal,
+  PanResponder,
   Pressable,
   StyleSheet,
   Text,
@@ -34,6 +37,11 @@ const formatDate = (value: number): string =>
     hour: '2-digit',
     minute: '2-digit',
   });
+
+const MAX_SCALE = 4;
+const SWIPE_THRESHOLD = 70;
+const clamp = (value: number, min: number, max: number): number =>
+  Math.min(max, Math.max(min, value));
 
 function VideoStage({ uri }: { uri: string }): React.JSX.Element {
   const player = useVideoPlayer(uri, (instance) => {
@@ -66,8 +74,26 @@ export function MediaViewer({
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [scale, setScale] = useState(1);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
 
   const itemId = item?.id ?? null;
+  const pan = useRef(new Animated.Value(0)).current;
+  const scaleRef = useRef(1);
+  const offsetRef = useRef({ x: 0, y: 0 });
+  const dragStartRef = useRef({ x: 0, y: 0 });
+  const pinchRef = useRef<{ distance: number; scale: number } | null>(null);
+  const lastTapRef = useRef(0);
+
+  const applyScale = (next: number): void => {
+    const value = clamp(next, 1, MAX_SCALE);
+    scaleRef.current = value;
+    setScale(value);
+    if (value <= 1) {
+      offsetRef.current = { x: 0, y: 0 };
+      setOffset({ x: 0, y: 0 });
+    }
+  };
 
   useEffect(() => {
     if (!item) return;
@@ -77,6 +103,11 @@ export function MediaViewer({
     setNote(null);
     setProgress(0);
     setLoading(true);
+    setScale(1);
+    scaleRef.current = 1;
+    setOffset({ x: 0, y: 0 });
+    offsetRef.current = { x: 0, y: 0 };
+    pan.setValue(0);
     void loadOriginalFile(item, (fraction) => {
       if (alive) setProgress(fraction);
     })
@@ -93,13 +124,89 @@ export function MediaViewer({
     return () => {
       alive = false;
     };
-  }, [item, itemId]);
+  }, [item, itemId, pan]);
 
-  // Warm the neighbour so the next arrow is instant.
+  // Warm the neighbours so the next swipe is instant.
   useEffect(() => {
-    const next = items[index + 1];
-    if (next) void loadOriginalFile(next).catch(() => undefined);
+    for (const next of [items[index + 1], items[index - 1], items[index + 2]]) {
+      if (next) void loadOriginalFile(next).catch(() => undefined);
+    }
   }, [index, items]);
+
+  const responder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (event, gesture) => {
+          if (event.nativeEvent.touches.length >= 2) return true;
+          if (scaleRef.current > 1) return Math.abs(gesture.dx) > 2 || Math.abs(gesture.dy) > 2;
+          return Math.abs(gesture.dx) > 8 && Math.abs(gesture.dx) > Math.abs(gesture.dy);
+        },
+        onPanResponderGrant: (event) => {
+          dragStartRef.current = { ...offsetRef.current };
+          const touches = event.nativeEvent.touches;
+          if (touches.length >= 2) {
+            const [a, b] = touches;
+            if (a && b) {
+              pinchRef.current = {
+                distance: Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY),
+                scale: scaleRef.current,
+              };
+            }
+          }
+        },
+        onPanResponderMove: (event, gesture) => {
+          const touches = event.nativeEvent.touches;
+          if (touches.length >= 2) {
+            const [a, b] = touches;
+            if (!a || !b) return;
+            const distance = Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
+            if (!pinchRef.current) {
+              pinchRef.current = { distance, scale: scaleRef.current };
+              return;
+            }
+            applyScale(pinchRef.current.scale * (distance / pinchRef.current.distance));
+            return;
+          }
+          if (pinchRef.current) return;
+          if (scaleRef.current > 1) {
+            const next = {
+              x: dragStartRef.current.x + gesture.dx,
+              y: dragStartRef.current.y + gesture.dy,
+            };
+            offsetRef.current = next;
+            setOffset(next);
+          } else {
+            pan.setValue(gesture.dx);
+          }
+        },
+        onPanResponderRelease: (_event, gesture) => {
+          pinchRef.current = null;
+          if (scaleRef.current > 1) return;
+          if (
+            Math.abs(gesture.dx) > SWIPE_THRESHOLD &&
+            Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.2
+          ) {
+            const direction = gesture.dx < 0 ? 1 : -1;
+            const target = index + direction;
+            if (target >= 0 && target < items.length) {
+              Animated.timing(pan, {
+                toValue: direction > 0 ? -420 : 420,
+                duration: 120,
+                useNativeDriver: true,
+              }).start(() => onIndexChange(target));
+              return;
+            }
+          }
+          Animated.spring(pan, { toValue: 0, useNativeDriver: true, bounciness: 3 }).start();
+        },
+        onPanResponderTerminate: () => {
+          pinchRef.current = null;
+          pan.setValue(0);
+        },
+      }),
+    [index, items.length, onIndexChange, pan],
+  );
 
   if (!item) return null;
 
@@ -135,6 +242,18 @@ export function MediaViewer({
     );
   };
 
+  const onPhotoTap = (): void => {
+    const now = Date.now();
+    if (now - lastTapRef.current < 280) {
+      lastTapRef.current = 0;
+      if (scaleRef.current > 1) applyScale(1);
+      else applyScale(2.2);
+      return;
+    }
+    lastTapRef.current = now;
+  };
+
+  const zoomed = scale > 1;
   const hasPrev = index > 0;
   const hasNext = index < items.length - 1;
 
@@ -155,7 +274,7 @@ export function MediaViewer({
           </Pressable>
         </View>
 
-        <View style={styles.body}>
+        <View style={styles.body} {...responder.panHandlers}>
           {loading ? (
             <View style={styles.center}>
               <ActivityIndicator color="#ffffff" />
@@ -174,7 +293,26 @@ export function MediaViewer({
           ) : null}
 
           {file && item.kind === 'photo' ? (
-            <Image source={{ uri: file.uri }} style={styles.photo} resizeMode="contain" />
+            <Animated.View
+              style={[styles.photoWrap, { transform: [{ translateX: pan }] }]}
+            >
+              <Pressable onPress={onPhotoTap} style={styles.photoTap}>
+                <Image
+                  source={{ uri: file.uri }}
+                  style={[
+                    styles.photo,
+                    {
+                      transform: [
+                        { translateX: offset.x },
+                        { translateY: offset.y },
+                        { scale },
+                      ],
+                    },
+                  ]}
+                  resizeMode="contain"
+                />
+              </Pressable>
+            </Animated.View>
           ) : null}
 
           {file && item.kind === 'video' ? <VideoStage uri={file.uri} /> : null}
@@ -189,7 +327,7 @@ export function MediaViewer({
             </View>
           ) : null}
 
-          {hasPrev ? (
+          {hasPrev && !zoomed ? (
             <Pressable
               accessibilityLabel="Previous"
               onPress={() => onIndexChange(index - 1)}
@@ -198,7 +336,7 @@ export function MediaViewer({
               <Feather name="chevron-left" size={22} color="#ffffff" />
             </Pressable>
           ) : null}
-          {hasNext ? (
+          {hasNext && !zoomed ? (
             <Pressable
               accessibilityLabel="Next"
               onPress={() => onIndexChange(index + 1)}
@@ -215,8 +353,34 @@ export function MediaViewer({
             {formatBytes(item.size)} ·{' '}
             {item.source === 'vault' ? 'Encrypted in Telegram' : 'Direct from channel'}
           </Text>
+          {item.caption ? (
+            <Text style={styles.caption} numberOfLines={3}>
+              {item.caption}
+            </Text>
+          ) : null}
           {note ? <Text style={styles.note}>{note}</Text> : null}
           <View style={styles.actions}>
+            {item.kind === 'photo' ? (
+              <View style={styles.zoomGroup}>
+                <Pressable
+                  accessibilityLabel="Zoom out"
+                  onPress={() => applyScale(scale - 0.5)}
+                  style={styles.zoomButton}
+                >
+                  <Feather name="zoom-out" size={15} color="#ffffff" />
+                </Pressable>
+                <Pressable
+                  accessibilityLabel="Zoom in"
+                  onPress={() => applyScale(scale + 0.5)}
+                  style={styles.zoomButton}
+                >
+                  <Feather name="zoom-in" size={15} color="#ffffff" />
+                </Pressable>
+                <Pressable accessibilityLabel="Reset zoom" onPress={() => applyScale(1)} style={styles.zoomButton}>
+                  <Feather name="maximize-2" size={14} color="#ffffff" />
+                </Pressable>
+              </View>
+            ) : null}
             <Pressable onPress={() => void save()} disabled={!file} style={styles.action}>
               <Feather name="download" size={16} color="#ffffff" />
               <Text style={styles.actionLabel}>Save</Text>
@@ -260,10 +424,19 @@ const createStyles = (colors: Palette) =>
       justifyContent: 'center',
       borderRadius: radius.pill,
     },
-    body: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space(2) },
+    body: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: space(2),
+      overflow: 'hidden',
+    },
     center: { alignItems: 'center', gap: space(3) },
     status: { color: 'rgba(255,255,255,0.7)', fontSize: 12, textAlign: 'center' },
+    photoWrap: { width: '100%', height: '100%' },
+    photoTap: { flex: 1 },
     photo: { width: '100%', height: '100%' },
+    caption: { color: 'rgba(255,255,255,0.8)', fontSize: 12, lineHeight: 17 },
     fileCard: {
       alignItems: 'center',
       gap: space(3),
@@ -293,7 +466,16 @@ const createStyles = (colors: Palette) =>
       gap: space(2),
     },
     note: { color: colors.success, fontSize: 11 },
-    actions: { flexDirection: 'row', alignItems: 'center', gap: space(3) },
+    actions: { flexDirection: 'row', alignItems: 'center', gap: space(2), flexWrap: 'wrap' },
+    zoomGroup: { flexDirection: 'row', alignItems: 'center', gap: space(1.5) },
+    zoomButton: {
+      width: 34,
+      height: 34,
+      borderRadius: radius.pill,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: 'rgba(255,255,255,0.1)',
+    },
     action: {
       flexDirection: 'row',
       alignItems: 'center',

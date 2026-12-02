@@ -1,10 +1,10 @@
 /**
  * Photos tab: the channel timeline, decrypted on the phone, with upload.
- * Mirrors the web gallery: month/day sections with a justified grid, search,
- * kind and date filters, multi-select with bulk download/delete, encrypted or
- * direct uploads, pull to refresh, and the channel passphrase banner.
+ * Mirrors the web gallery: search in the top bar, month/day sections with a
+ * justified grid, date filter, encrypted or direct uploads, multi-select with
+ * bulk download/delete, pull to refresh, and the channel passphrase banner.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, memo, type JSX } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -14,29 +14,30 @@ import {
   RefreshControl,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
+import { useRouter } from 'expo-router';
 import Feather from '@expo/vector-icons/Feather';
 import { useVault } from '../../state/VaultProvider';
 import { useChannelVaults } from '../../hooks/useChannelVaults';
 import { usePhotoTimeline } from '../../hooks/usePhotoTimeline';
 import { ChannelVaultBanner } from '../../components/ChannelVaultBanner';
+import { ChannelPickerModal } from '../../components/ChannelPickerModal';
 import { DateFilter } from '../../components/DateFilter';
+import { TopBar } from '../../components/TopBar';
 import { deleteMediaItems } from '../../lib/media/deletion';
 import {
   loadOriginalFile,
   loadThumbnailUri,
+  prefetchThumbnails,
   saveFileToDocuments,
 } from '../../lib/media/files';
 import { pickMedia, uploadAssets, type UploadProgress } from '../../lib/media/upload';
 import { buildRows, groupTimeline, GALLERY_GAP, type GalleryRow } from '../../lib/media/grouping';
 import type { MediaItem } from '../../lib/media/types';
 import { MediaViewer } from '../../components/MediaViewer';
-import { Button, Chip, Notice, ProgressBar, Screen } from '../../ui';
+import { Button, Notice, ProgressBar, Screen } from '../../ui';
 import { radius, space, useStyles, useTheme, type Palette } from '../../theme';
-
-type Filter = 'all' | 'photo' | 'video' | 'file';
 
 const MAX_SELECTED_FILES = 100;
 
@@ -56,23 +57,27 @@ const duration = (seconds: number | undefined): string => {
 const describe = (failure: unknown): string =>
   failure instanceof Error && failure.message ? failure.message : 'Something went wrong.';
 
-function MediaTile({
+interface TileProps {
+  readonly item: MediaItem;
+  readonly width: number;
+  readonly height: number;
+  readonly selected: boolean;
+  readonly selecting: boolean;
+  readonly onOpen: (item: MediaItem) => void;
+  readonly onLongPress: (item: MediaItem) => void;
+  readonly onToggleSelect: (item: MediaItem) => void;
+}
+
+const MediaTile = memo(function MediaTile({
   item,
   width,
   height,
   selected,
   selecting,
-  onPress,
+  onOpen,
   onLongPress,
-}: {
-  item: MediaItem;
-  width: number;
-  height: number;
-  selected: boolean;
-  selecting: boolean;
-  onPress: () => void;
-  onLongPress: () => void;
-}): JSX.Element {
+  onToggleSelect,
+}: TileProps): JSX.Element {
   const styles = useStyles(createStyles);
   const { palette } = useTheme();
   const [uri, setUri] = useState<string | null>(null);
@@ -80,7 +85,6 @@ function MediaTile({
 
   useEffect(() => {
     let alive = true;
-    setUri(null);
     void loadThumbnailUri(item)
       .then((next) => {
         if (alive) setUri(next);
@@ -100,14 +104,15 @@ function MediaTile({
       }}
       onLongPress={() => {
         longPressed.current = true;
-        onLongPress();
+        onLongPress(item);
       }}
       onPress={() => {
         if (longPressed.current) {
           longPressed.current = false;
           return;
         }
-        onPress();
+        if (selecting) onToggleSelect(item);
+        else onOpen(item);
       }}
       accessibilityRole="button"
       accessibilityLabel={`${item.kind} ${item.fileName}`}
@@ -148,7 +153,7 @@ function MediaTile({
       ) : null}
     </Pressable>
   );
-}
+});
 
 export default function PhotosScreen(): JSX.Element {
   const {
@@ -160,6 +165,7 @@ export default function PhotosScreen(): JSX.Element {
   } = useVault();
   const { palette } = useTheme();
   const styles = useStyles(createStyles);
+  const router = useRouter();
 
   const channelIds = useMemo(
     () => selectedChannels.map((entry) => entry.id),
@@ -172,7 +178,6 @@ export default function PhotosScreen(): JSX.Element {
   const timeline = usePhotoTimeline({ channelIds, enabled });
 
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<Filter>('all');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -182,6 +187,8 @@ export default function PhotosScreen(): JSX.Element {
   const [viewerId, setViewerId] = useState<string | null>(null);
   const [uploading, setUploading] = useState<UploadProgress | null>(null);
   const [listWidth, setListWidth] = useState(0);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [firstVisibleRow, setFirstVisibleRow] = useState(0);
   const uploadAbort = useRef<AbortController | null>(null);
 
   const selecting = selectedIds.size > 0;
@@ -207,7 +214,6 @@ export default function PhotosScreen(): JSX.Element {
     const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
     const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
     return items.filter((item) => {
-      if (filter !== 'all' && item.kind !== filter) return false;
       if (fromMs !== null && Number.isFinite(fromMs) && item.takenAt < fromMs) return false;
       if (toMs !== null && Number.isFinite(toMs) && item.takenAt > toMs) return false;
       if (!needle) return true;
@@ -215,7 +221,7 @@ export default function PhotosScreen(): JSX.Element {
         .toLowerCase()
         .includes(needle);
     });
-  }, [dateFrom, dateTo, filter, items, query]);
+  }, [dateFrom, dateTo, items, query]);
 
   const rows = useMemo<GalleryRow[]>(
     () => buildRows(groupTimeline(visible), Math.max(1, listWidth - space(8))),
@@ -231,16 +237,6 @@ export default function PhotosScreen(): JSX.Element {
     if (viewerId && viewerIndex === -1) setViewerId(null);
   }, [viewerId, viewerIndex]);
 
-  const counts = useMemo(
-    () => ({
-      all: items.length,
-      photo: items.filter((item) => item.kind === 'photo').length,
-      video: items.filter((item) => item.kind === 'video').length,
-      file: items.filter((item) => item.kind === 'file').length,
-    }),
-    [items],
-  );
-
   const selectedItems = useMemo(
     () => visible.filter((item) => selectedIds.has(item.id)),
     [selectedIds, visible],
@@ -250,45 +246,62 @@ export default function PhotosScreen(): JSX.Element {
     [selectedItems],
   );
 
+  // Warm the previews just below the viewport so fast scrolling never waits on
+  // a Telegram round trip for every tile.
+  useEffect(() => {
+    const batch: MediaItem[] = [];
+    for (let index = firstVisibleRow; index < Math.min(rows.length, firstVisibleRow + 6); index += 1) {
+      const row = rows[index];
+      if (row?.kind === 'items') batch.push(...row.boxes.map((box) => box.item));
+    }
+    if (batch.length > 0) prefetchThumbnails(batch);
+  }, [firstVisibleRow, rows]);
+
+  const onViewableItemsChanged = useRef(
+    (info: { viewableItems: { index?: number | undefined }[] }): void => {
+      const first = info.viewableItems[0];
+      if (first?.index !== undefined) setFirstVisibleRow(first.index);
+    },
+  ).current;
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 10 }).current;
+
   const clearSelection = useCallback(() => setSelectedIds(new Set()), []);
 
-  const toggleSelected = useCallback(
-    (item: MediaItem) => {
-      setLocalError(null);
-      setSelectedIds((current) => {
-        const next = new Set(current);
-        if (next.has(item.id)) {
-          next.delete(item.id);
-          return next;
-        }
-        if (next.size >= MAX_SELECTED_FILES) {
-          setLocalError(`You can select up to ${MAX_SELECTED_FILES} files at a time.`);
-          return current;
-        }
-        next.add(item.id);
+  const toggleSelected = useCallback((item: MediaItem) => {
+    setLocalError(null);
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(item.id)) {
+        next.delete(item.id);
         return next;
-      });
-    },
-    [],
-  );
+      }
+      if (next.size >= MAX_SELECTED_FILES) {
+        setLocalError(`You can select up to ${MAX_SELECTED_FILES} files at a time.`);
+        return current;
+      }
+      next.add(item.id);
+      return next;
+    });
+  }, []);
 
-  const startSelection = useCallback(
-    (item: MediaItem) => {
-      setLocalError(null);
-      setSelectedIds((current) => new Set(current).add(item.id));
-    },
-    [],
-  );
+  const startSelection = useCallback((item: MediaItem) => {
+    setLocalError(null);
+    setSelectedIds((current) => new Set(current).add(item.id));
+  }, []);
+
+  const openViewer = useCallback((item: MediaItem) => setViewerId(item.id), []);
 
   const selectAll = useCallback(() => {
     setLocalError(null);
-    const next = new Set(selectedIds);
-    for (const item of visible) {
-      if (next.size >= MAX_SELECTED_FILES) break;
-      next.add(item.id);
-    }
-    setSelectedIds(next);
-  }, [selectedIds, visible]);
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const item of visible) {
+        if (next.size >= MAX_SELECTED_FILES) break;
+        next.add(item.id);
+      }
+      return next;
+    });
+  }, [visible]);
 
   const removeItems = useCallback(
     async (entries: readonly MediaItem[]): Promise<void> => {
@@ -394,7 +407,7 @@ export default function PhotosScreen(): JSX.Element {
     uploadAbort.current = null;
   };
 
-  const filtering = Boolean(query.trim() || filter !== 'all' || dateFilterActive);
+  const filtering = Boolean(query.trim() || dateFilterActive);
   const error = localError ?? timeline.error;
   const title =
     selectedChannels.length === 1
@@ -410,17 +423,39 @@ export default function PhotosScreen(): JSX.Element {
     .filter(Boolean)
     .join(' · ');
 
+  const vaultLabel =
+    selectedChannels.length === 1
+      ? (selectedChannels[0]?.title ?? 'Vault')
+      : selectedChannels.length > 1
+        ? `${selectedChannels.length} channels`
+        : 'Vault';
+
   return (
     <Screen style={styles.screen}>
+      <TopBar
+        mode="photos"
+        query={query}
+        onQueryChange={setQuery}
+        accountName={account?.displayName ?? 'Vault'}
+        syncing={timeline.loading || (vaults.states.size > 0 && !vaults.settled) || uploading !== null}
+        vaultLabel={vaultLabel}
+        onOpenChannels={() => setPickerOpen(true)}
+        onOpenSettings={() => router.push('/settings')}
+      />
+
       <FlatList
         data={rows}
         keyExtractor={(row) => row.key}
         contentContainerStyle={styles.list}
         extraData={selectedIds}
         onLayout={(event) => setListWidth(event.nativeEvent.layout.width)}
-        initialNumToRender={10}
-        maxToRenderPerBatch={8}
-        windowSize={9}
+        initialNumToRender={8}
+        maxToRenderPerBatch={6}
+        updateCellsBatchingPeriod={40}
+        windowSize={7}
+        removeClippedSubviews
+        viewabilityConfig={viewabilityConfig}
+        onViewableItemsChanged={onViewableItemsChanged}
         refreshControl={
           <RefreshControl
             refreshing={timeline.loading}
@@ -444,28 +479,56 @@ export default function PhotosScreen(): JSX.Element {
                   {subtitle}
                 </Text>
               </View>
-              <Button
-                label="Upload"
-                icon={<Feather name="upload" size={16} color={palette.accentInk} />}
-                onPress={() => void upload()}
-                disabled={!channel || uploading !== null}
-              />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Sync channels"
+                onPress={() => {
+                  vaults.recheck();
+                  void timeline.reload();
+                }}
+                style={styles.iconCircle}
+              >
+                {timeline.loading ? (
+                  <ActivityIndicator size="small" color={palette.muted} />
+                ) : (
+                  <Feather name="refresh-cw" size={16} color={palette.muted} />
+                )}
+              </Pressable>
             </View>
 
-            <View style={styles.searchRow}>
-              <Feather name="search" size={16} color={palette.muted} />
-              <TextInput
-                style={styles.searchInput}
-                value={query}
-                onChangeText={setQuery}
-                placeholder="Search your photos"
-                placeholderTextColor={palette.muted}
-                autoCapitalize="none"
-                autoCorrect={false}
+            <View style={styles.controls}>
+              <DateFilter
+                from={dateFrom}
+                to={dateTo}
+                onChange={(from, to) => {
+                  setDateFrom(from);
+                  setDateTo(to);
+                  clearSelection();
+                }}
               />
-              {query ? (
-                <Pressable accessibilityLabel="Clear search" onPress={() => setQuery('')}>
-                  <Feather name="x" size={15} color={palette.muted} />
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityState={{ checked: encryptUploads }}
+                onPress={() => setEncryptUploads(!encryptUploads)}
+                style={[styles.encryptChip, encryptUploads && styles.encryptChipOn]}
+              >
+                <Feather
+                  name={encryptUploads ? 'lock' : 'unlock'}
+                  size={12}
+                  color={encryptUploads ? palette.success : palette.muted}
+                />
+                <Text style={[styles.encryptText, encryptUploads && { color: palette.success }]}>
+                  {encryptUploads ? 'Encrypted uploads' : 'Direct uploads'}
+                </Text>
+              </Pressable>
+              {visible.length > 0 && selectedIds.size < MAX_SELECTED_FILES ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Select all"
+                  onPress={selectAll}
+                  style={styles.iconCircle}
+                >
+                  <Feather name="list" size={15} color={palette.muted} />
                 </Pressable>
               ) : null}
             </View>
@@ -501,59 +564,6 @@ export default function PhotosScreen(): JSX.Element {
               error={vaults.error}
               onUnlock={vaults.unlock}
             />
-
-            <View style={styles.filters}>
-              <Chip label={`All ${counts.all}`} active={filter === 'all'} onPress={() => setFilter('all')} />
-              <Chip
-                label={`Photos ${counts.photo}`}
-                active={filter === 'photo'}
-                onPress={() => setFilter('photo')}
-              />
-              <Chip
-                label={`Videos ${counts.video}`}
-                active={filter === 'video'}
-                onPress={() => setFilter('video')}
-              />
-              <Chip
-                label={`Files ${counts.file}`}
-                active={filter === 'file'}
-                onPress={() => setFilter('file')}
-              />
-              <DateFilter
-                from={dateFrom}
-                to={dateTo}
-                onChange={(from, to) => {
-                  setDateFrom(from);
-                  setDateTo(to);
-                  clearSelection();
-                }}
-              />
-              <Pressable
-                accessibilityRole="switch"
-                accessibilityState={{ checked: encryptUploads }}
-                onPress={() => setEncryptUploads(!encryptUploads)}
-                style={[styles.encryptChip, encryptUploads && styles.encryptChipOn]}
-              >
-                <Feather
-                  name={encryptUploads ? 'lock' : 'unlock'}
-                  size={12}
-                  color={encryptUploads ? palette.success : palette.muted}
-                />
-                <Text
-                  style={[
-                    styles.encryptText,
-                    encryptUploads && { color: palette.success },
-                  ]}
-                >
-                  {encryptUploads ? 'Encrypted uploads' : 'Direct uploads'}
-                </Text>
-              </Pressable>
-              {visible.length > 0 && selectedIds.size < MAX_SELECTED_FILES ? (
-                <Pressable accessibilityLabel="Select all" onPress={selectAll} style={styles.selectAll}>
-                  <Feather name="list" size={14} color={palette.muted} />
-                </Pressable>
-              ) : null}
-            </View>
           </View>
         }
         renderItem={({ item: row }) => {
@@ -591,11 +601,9 @@ export default function PhotosScreen(): JSX.Element {
                     height={row.height}
                     selected={selectedIds.has(box.item.id)}
                     selecting={selecting}
-                    onPress={() => {
-                      if (selecting) toggleSelected(box.item);
-                      else setViewerId(box.item.id);
-                    }}
-                    onLongPress={() => startSelection(box.item)}
+                    onOpen={openViewer}
+                    onLongPress={startSelection}
+                    onToggleSelect={toggleSelected}
                   />
                 </View>
               ))}
@@ -631,10 +639,16 @@ export default function PhotosScreen(): JSX.Element {
                   small
                   onPress={() => {
                     setQuery('');
-                    setFilter('all');
                     setDateFrom('');
                     setDateTo('');
                   }}
+                />
+              ) : !enabled ? (
+                <Button
+                  label="Select channels"
+                  variant="secondary"
+                  small
+                  onPress={() => setPickerOpen(true)}
                 />
               ) : null}
             </View>
@@ -677,6 +691,21 @@ export default function PhotosScreen(): JSX.Element {
         </View>
       ) : null}
 
+      {!selecting ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Upload files"
+          disabled={!channel || uploading !== null}
+          onPress={() => void upload()}
+          style={({ pressed }) => [
+            styles.fab,
+            { opacity: !channel || uploading !== null ? 0.5 : pressed ? 0.85 : 1 },
+          ]}
+        >
+          <Feather name="plus" size={26} color={palette.accentInk} />
+        </Pressable>
+      ) : null}
+
       {viewerId !== null && viewerIndex >= 0 ? (
         <MediaViewer
           items={visible}
@@ -686,6 +715,8 @@ export default function PhotosScreen(): JSX.Element {
           onDelete={(item) => removeItems([item])}
         />
       ) : null}
+
+      <ChannelPickerModal visible={pickerOpen} onClose={() => setPickerOpen(false)} />
     </Screen>
   );
 }
@@ -693,25 +724,14 @@ export default function PhotosScreen(): JSX.Element {
 const createStyles = (colors: Palette) =>
   StyleSheet.create({
     screen: { padding: 0 },
-    list: { padding: space(4), paddingBottom: space(24) },
-    header: { gap: space(3), marginBottom: space(2) },
-    titleRow: { flexDirection: 'row', alignItems: 'center', gap: space(3) },
+    list: { paddingHorizontal: space(4), paddingBottom: space(24) },
+    header: { gap: space(3), paddingTop: space(4), paddingBottom: space(2) },
+    titleRow: { flexDirection: 'row', alignItems: 'center', gap: space(3), paddingTop: space(1) },
     headerText: { flex: 1, gap: 2 },
-    title: { fontSize: 22, fontWeight: '600', color: colors.ink },
+    title: { fontSize: 26, fontWeight: '600', color: colors.ink },
     subtitle: { fontSize: 12, color: colors.muted },
-    searchRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: space(2),
-      borderRadius: radius.pill,
-      paddingHorizontal: space(3.5),
-      backgroundColor: colors.surface,
-      minHeight: 44,
-    },
-    searchInput: { flex: 1, fontSize: 14, color: colors.ink, paddingVertical: space(2) },
-    filters: { flexDirection: 'row', flexWrap: 'wrap', gap: space(2), alignItems: 'center' },
-    uploadBox: { flexDirection: 'row', alignItems: 'center', gap: space(3) },
-    selectAll: {
+    controls: { flexDirection: 'row', flexWrap: 'wrap', gap: space(2), alignItems: 'center' },
+    iconCircle: {
       width: 34,
       height: 34,
       borderRadius: radius.pill,
@@ -719,6 +739,7 @@ const createStyles = (colors: Palette) =>
       justifyContent: 'center',
       backgroundColor: colors.surface,
     },
+    uploadBox: { flexDirection: 'row', alignItems: 'center', gap: space(3) },
     encryptChip: {
       flexDirection: 'row',
       alignItems: 'center',
@@ -806,6 +827,22 @@ const createStyles = (colors: Palette) =>
     empty: { fontSize: 12, color: colors.muted, textAlign: 'center', lineHeight: 18 },
     footer: { alignItems: 'center', gap: space(3), paddingVertical: space(4), minHeight: 48 },
     endText: { fontSize: 11, color: colors.muted },
+    fab: {
+      position: 'absolute',
+      right: space(5),
+      bottom: space(5),
+      width: 56,
+      height: 56,
+      borderRadius: 28,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.accent,
+      shadowColor: '#000000',
+      shadowOpacity: 0.25,
+      shadowRadius: 10,
+      shadowOffset: { width: 0, height: 4 },
+      elevation: 8,
+    },
     bulkBar: {
       position: 'absolute',
       left: space(3),

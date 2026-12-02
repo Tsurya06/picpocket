@@ -9,7 +9,10 @@ import type { MediaItem } from './types';
 
 const THUMB_DIR = 'pp-previews';
 const ORIGIN_DIR = 'pp-originals';
-const MAX_CONCURRENT = 4;
+const MAX_CONCURRENT = 6;
+
+/** One download per preview, even when two tiles ask for the same item. */
+const inFlightThumbs = new Map<string, Promise<string | null>>();
 
 let active = 0;
 const waiting: (() => void)[] = [];
@@ -31,6 +34,18 @@ const withSlot = async <T,>(task: () => Promise<T>): Promise<T> => {
 const dir = (base: Directory, name: string): Directory => {
   const folder = new Directory(base, name);
   if (!folder.exists) folder.create({ intermediates: true, idempotent: true });
+  return folder;
+};
+
+// Creating/looking up the folder on every tile adds file-system work to each
+// preview. Keep the handles once they exist; clearMediaCache drops them.
+const folderCache = new Map<string, Directory>();
+const cachedDir = (base: Directory, name: string): Directory => {
+  const key = `${base.uri}/${name}`;
+  const known = folderCache.get(key);
+  if (known) return known;
+  const folder = dir(base, name);
+  folderCache.set(key, folder);
   return folder;
 };
 
@@ -66,11 +81,14 @@ const thumbExtension = (item: MediaItem): string =>
 export async function loadThumbnailUri(item: MediaItem): Promise<string | null> {
   if (!item.hasThumb) return null;
   const name = `${thumbnailCacheId(item)}${thumbExtension(item)}`;
-  const cached = new File(dir(Paths.cache, THUMB_DIR), name);
+  const cached = new File(cachedDir(Paths.cache, THUMB_DIR), name);
   if (cached.exists) return cached.uri;
 
-  return withSlot(async () => {
-    const rechecked = new File(dir(Paths.cache, THUMB_DIR), name);
+  const running = inFlightThumbs.get(name);
+  if (running) return running;
+
+  const task = withSlot(async () => {
+    const rechecked = new File(cachedDir(Paths.cache, THUMB_DIR), name);
     if (rechecked.exists) return rechecked.uri;
 
     let plain: Uint8Array;
@@ -94,8 +112,23 @@ export async function loadThumbnailUri(item: MediaItem): Promise<string | null> 
         : download.bytes;
     }
 
-    return writeFile(dir(Paths.cache, THUMB_DIR), name, plain);
+    return writeFile(cachedDir(Paths.cache, THUMB_DIR), name, plain);
+  }).finally(() => {
+    inFlightThumbs.delete(name);
   });
+
+  inFlightThumbs.set(name, task);
+  return task;
+}
+
+/**
+ * Starts previews for items that are about to scroll into view. Errors are
+ * ignored: the tile retries when it actually mounts.
+ */
+export function prefetchThumbnails(items: readonly MediaItem[]): void {
+  for (const item of items) {
+    void loadThumbnailUri(item).catch(() => undefined);
+  }
 }
 
 export interface OriginalFile {
@@ -109,7 +142,7 @@ export async function loadOriginalFile(
   onProgress?: (fraction: number) => void,
 ): Promise<OriginalFile> {
   const name = `${safeName(item.id)}${extensionFor(item.mimeType)}`;
-  const cached = new File(dir(Paths.cache, ORIGIN_DIR), name);
+  const cached = new File(cachedDir(Paths.cache, ORIGIN_DIR), name);
   if (cached.exists) return { uri: cached.uri, mimeType: item.mimeType };
 
   let sealed: Uint8Array;
@@ -130,7 +163,7 @@ export async function loadOriginalFile(
   }
 
   const plain = item.source === 'vault' ? vault.decryptBytes(sealed, item.channelId) : sealed;
-  const uri = await writeFile(dir(Paths.cache, ORIGIN_DIR), name, plain);
+  const uri = await writeFile(cachedDir(Paths.cache, ORIGIN_DIR), name, plain);
   return { uri, mimeType: item.mimeType };
 }
 
@@ -156,6 +189,8 @@ export async function clearMediaCache(): Promise<void> {
     const folder = new Directory(Paths.cache, name);
     if (folder.exists) folder.delete();
   }
+  folderCache.clear();
+  inFlightThumbs.clear();
 }
 
 /** Copies a decrypted original into the app's documents so it survives cache clears. */

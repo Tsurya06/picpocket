@@ -1,11 +1,13 @@
 import { useEffect, useState, type JSX } from 'react';
-import { Alert, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useRouter } from 'expo-router';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
-import { useVault } from '../../state/VaultProvider';
-import { ChannelPickerModal } from '../../components/ChannelPickerModal';
-import { clearMediaCache, mediaCacheStats } from '../../lib/media/files';
-import { Button, Card, Label, Notice, Screen, Toggle, Value } from '../../ui';
-import { space, useStyles, useTheme, type Palette } from '../../theme';
+import { useVault } from '../state/VaultProvider';
+import { ChannelPickerModal } from '../components/ChannelPickerModal';
+import { clearMediaCache, mediaCacheStats } from '../lib/media/files';
+import { Button, Card, Label, Notice, Screen, Toggle, Value } from '../ui';
+import { radius, space, useStyles, useTheme, type Palette } from '../theme';
 
 const formatBytes = (bytes: number): string => {
   if (bytes < 1024) return `${bytes} B`;
@@ -32,6 +34,7 @@ export default function SettingsScreen(): JSX.Element {
   const [clearing, setClearing] = useState(false);
   const { mode, palette, toggle } = useTheme();
   const styles = useStyles(createStyles);
+  const router = useRouter();
 
   useEffect(() => {
     void mediaCacheStats()
@@ -53,8 +56,20 @@ export default function SettingsScreen(): JSX.Element {
     selectedChannels.length > 1 ? `${selectedChannels.length} channels` : (channel?.title ?? 'None selected');
 
   return (
-    <Screen style={styles.screen}>
-      <ScrollView contentContainerStyle={styles.content}>
+    <SafeAreaView style={styles.screen} edges={['top']}>
+      <Screen style={styles.screen}>
+        <View style={styles.header}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+            onPress={() => router.back()}
+            style={styles.backButton}
+          >
+            <Feather name="arrow-left" size={20} color={palette.ink} />
+          </Pressable>
+          <Text style={styles.headerTitle}>Settings</Text>
+        </View>
+        <ScrollView contentContainerStyle={styles.content}>
         {error ? <Notice tone="error">{error}</Notice> : null}
 
         <Card title="Telegram account">
@@ -182,16 +197,32 @@ export default function SettingsScreen(): JSX.Element {
             </Text>
           </View>
         </Card>
-      </ScrollView>
+        </ScrollView>
 
-      <ChannelPickerModal visible={pickerOpen} onClose={() => setPickerOpen(false)} />
-    </Screen>
+        <ChannelPickerModal visible={pickerOpen} onClose={() => setPickerOpen(false)} />
+      </Screen>
+    </SafeAreaView>
   );
 }
 
 const createStyles = (colors: Palette) =>
   StyleSheet.create({
-    screen: { padding: 0 },
+    screen: { padding: 0, flex: 1 },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: space(2),
+      paddingHorizontal: space(3),
+      paddingVertical: space(2),
+    },
+    backButton: {
+      width: 40,
+      height: 40,
+      borderRadius: radius.pill,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    headerTitle: { fontSize: 20, fontWeight: '600', color: colors.ink },
     content: { padding: space(4), paddingBottom: space(12), gap: space(3) },
     muted: { fontSize: 12, color: colors.muted, lineHeight: 17, flexShrink: 1 },
     aboutRow: { flexDirection: 'row', gap: space(2), alignItems: 'flex-start' },

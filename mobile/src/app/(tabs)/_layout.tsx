@@ -1,18 +1,13 @@
 import { Tabs } from 'expo-router';
-import { Text } from 'react-native';
+import Feather from '@expo/vector-icons/Feather';
 import { useTheme } from '../../theme';
-
-const icon = (glyph: string) => (): React.JSX.Element =>
-  <Text style={{ fontSize: 18 }}>{glyph}</Text>;
 
 export default function TabsLayout(): React.JSX.Element {
   const { palette } = useTheme();
   return (
     <Tabs
       screenOptions={{
-        headerStyle: { backgroundColor: palette.bg },
-        headerTitleStyle: { fontSize: 16, color: palette.ink },
-        headerShadowVisible: false,
+        headerShown: false,
         tabBarStyle: {
           backgroundColor: palette.bg,
           borderTopColor: palette.border,
@@ -20,11 +15,31 @@ export default function TabsLayout(): React.JSX.Element {
         sceneStyle: { backgroundColor: palette.bg },
         tabBarActiveTintColor: palette.accent,
         tabBarInactiveTintColor: palette.muted,
+        tabBarLabelStyle: { fontSize: 11, fontWeight: '600' },
       }}
     >
-      <Tabs.Screen name="index" options={{ title: 'Photos', tabBarIcon: icon('🖼️') }} />
-      <Tabs.Screen name="whatsapp" options={{ title: 'WhatsApp', tabBarIcon: icon('💬') }} />
-      <Tabs.Screen name="settings" options={{ title: 'Settings', tabBarIcon: icon('⚙️') }} />
+      <Tabs.Screen
+        name="index"
+        options={{
+          title: 'Photos',
+          tabBarIcon: ({ focused, size }) => (
+            <Feather name="image" size={size} color={focused ? palette.accent : palette.muted} />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="whatsapp"
+        options={{
+          title: 'WhatsApp',
+          tabBarIcon: ({ focused, size }) => (
+            <Feather
+              name="message-circle"
+              size={size}
+              color={focused ? palette.accent : palette.muted}
+            />
+          ),
+        }}
+      />
     </Tabs>
   );
 }

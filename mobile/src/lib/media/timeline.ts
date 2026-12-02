@@ -81,11 +81,26 @@ export async function fetchTimelinePage(
   }
 
   const groups: PackedGroup[] = [];
-  for (const ref of batch.bundles) {
+  // Bundle indexes are independent; download them together instead of one
+  // Telegram round trip after another.
+  const indexes = await Promise.all(
+    batch.bundles.map(async (ref) => {
+      try {
+        const sealed = await telegramService.downloadOriginal(batch.channelId, ref.messageId);
+        return { ref, plain: vault.decryptBytes(sealed, batch.channelId) };
+      } catch {
+        return null;
+      }
+    }),
+  );
+  for (const entry of indexes) {
+    if (!entry) {
+      skipped += 1;
+      continue;
+    }
+    const ref = entry.ref;
     try {
-      const sealed = await telegramService.downloadOriginal(batch.channelId, ref.messageId);
-      const plain = vault.decryptBytes(sealed, batch.channelId);
-      const parsed: unknown = JSON.parse(bytesToUtf8(plain));
+      const parsed: unknown = JSON.parse(bytesToUtf8(entry.plain));
       if (!isMediaBundleIndex(parsed) || parsed.channelId !== batch.channelId) continue;
 
       groups.push({

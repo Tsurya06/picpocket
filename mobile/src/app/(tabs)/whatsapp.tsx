@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Directory } from 'expo-file-system';
+import { useRouter } from 'expo-router';
 import { useVault } from '../../state/VaultProvider';
+import { ChannelPickerModal } from '../../components/ChannelPickerModal';
+import { TopBar } from '../../components/TopBar';
 import { scanWhatsAppDirectory } from '../../lib/whatsapp/scan';
 import {
   loadRemoteWhatsAppBackup,
@@ -46,7 +49,11 @@ export default function WhatsAppScreen(): JSX.Element {
     setScheduleTime,
     lastSyncAt,
     markSynced,
+    account,
+    selectedChannels,
   } = useVault();
+  const router = useRouter();
+  const [pickerOpen, setPickerOpen] = useState(false);
 
   const [scan, setScan] = useState<DirectoryScan | null>(null);
   const [summary, setSummary] = useState<SyncPlanSummary | null>(null);
@@ -241,6 +248,20 @@ export default function WhatsAppScreen(): JSX.Element {
 
   return (
     <Screen style={styles.screen}>
+      <TopBar
+        mode="whatsapp"
+        query=""
+        onQueryChange={() => undefined}
+        accountName={account?.displayName ?? 'Vault'}
+        syncing={busy !== null}
+        vaultLabel={
+          selectedChannels.length > 1
+            ? `${selectedChannels.length} channels`
+            : (selectedChannels[0]?.title ?? 'Vault')
+        }
+        onOpenChannels={() => setPickerOpen(true)}
+        onOpenSettings={() => router.push('/settings')}
+      />
       <ScrollView contentContainerStyle={styles.content}>
         {disabledReason ? <Notice tone="info">{disabledReason}</Notice> : null}
         {error ? <Notice tone="error">{error}</Notice> : null}
@@ -386,6 +407,7 @@ export default function WhatsAppScreen(): JSX.Element {
           </Text>
         </Card>
       </ScrollView>
+      <ChannelPickerModal visible={pickerOpen} onClose={() => setPickerOpen(false)} />
     </Screen>
   );
 }
