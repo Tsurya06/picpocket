@@ -26,6 +26,12 @@ import {
   parseChannelHeader,
   type ChannelHeader,
 } from './channelHeader';
+import {
+  LIBRARY_SYNC_PREFIX,
+  librarySyncCaption,
+  parseLibrarySettings,
+  type LibrarySettings,
+} from './librarySync';
 
 /** Thin, typed façade over mtcute's MTProto client.
 
@@ -358,6 +364,7 @@ export class TelegramVaultService {
     phone: string,
     signal: AbortSignal,
   ): Promise<User> {
+    this.emitStage({ kind: 'sending' });
     const sent = await client.sendCode({ phone, abortSignal: signal });
     if (sent instanceof User) return sent;
 
@@ -869,6 +876,41 @@ export class TelegramVaultService {
         ...(first.passphraseWrap ? { passphraseWrap: first.passphraseWrap } : {}),
       },
     };
+  }
+
+  /** Newest library selection published by any signed-in device. */
+  async findLibrarySettings(): Promise<LibrarySettings | null> {
+    const client = this.requireClient();
+    return antiBan.run(
+      async () => {
+        const results = await client.searchGlobal({
+          query: LIBRARY_SYNC_PREFIX.replace(/:$/, ''),
+          limit: 50,
+        });
+        let newest: LibrarySettings | null = null;
+        for (const message of results) {
+          const settings = parseLibrarySettings(message.text);
+          if (!settings) continue;
+          if (!newest || settings.updatedAt > newest.updatedAt) newest = settings;
+        }
+        return newest;
+      },
+      { kind: 'read' },
+    );
+  }
+
+  /** Publishes the channel selection so the browser and phone share a library. */
+  async publishLibrarySettings(
+    channelId: string,
+    settings: LibrarySettings,
+  ): Promise<number> {
+    const client = this.requireClient();
+    const chat = await this.resolveChat(channelId);
+    const message = await antiBan.run(
+      () => client.sendText(chat.inputPeer, librarySyncCaption(settings)),
+      { kind: 'write' },
+    );
+    return message.id;
   }
 
   /** Publishes the channel vault header so other devices can derive its key. */

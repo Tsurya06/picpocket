@@ -20,6 +20,13 @@ import {
   parseThumbCaption,
 } from './captions';
 import { channelHeaderCaption, parseChannelHeader, type ChannelHeader } from './channelHeader';
+import { describeFloodWait } from './floodWait';
+import {
+  LIBRARY_SYNC_PREFIX,
+  librarySyncCaption,
+  parseLibrarySettings,
+  type LibrarySettings,
+} from './librarySync';
 
 export interface TelegramCredentials {
   readonly apiId: number;
@@ -157,6 +164,8 @@ const rnPlatform = {
 
 class TelegramService {
   private client: TelegramClient | null = null;
+  /** The client whose socket is already open, so login does not reconnect. */
+  private preparedClient: TelegramClient | null = null;
   private account: TelegramAccount | null = null;
   private readonly chats = new Map<string, Chat>();
   private pendingPhone: { phone: string; phoneCodeHash: string } | null = null;
@@ -176,6 +185,7 @@ class TelegramService {
 
   private createClient(credentials: TelegramCredentials): TelegramClient {
     this.dispose();
+    this.preparedClient = null;
     const client = new TelegramClient({
       apiId: credentials.apiId,
       apiHash: credentials.apiHash,
@@ -207,10 +217,31 @@ class TelegramService {
   dispose(): void {
     const client = this.client;
     this.client = null;
+    this.preparedClient = null;
     this.account = null;
     this.chats.clear();
     this.pendingPhone = null;
     if (client) void client.destroy().catch(() => undefined);
+  }
+
+  /**
+   * Opens the socket while the user is still typing the number. Best effort:
+   * a failure here is retried by `sendCode`, which reports the real error.
+   */
+  async prepare(credentials: TelegramCredentials): Promise<void> {
+    await this.connectedClient(credentials);
+  }
+
+  private async connectedClient(credentials: TelegramCredentials): Promise<TelegramClient> {
+    const client = this.client ?? this.createClient(credentials);
+    if (this.preparedClient === client) return client;
+    await withTimeout(
+      client.connect(),
+      CONNECT_TIMEOUT_MS,
+      'Could not reach Telegram. Check the internet connection and try again.',
+    );
+    this.preparedClient = client;
+    return client;
   }
 
   /** Sends the login code; returns true when the number is already signed in. */
@@ -218,13 +249,12 @@ class TelegramService {
     credentials: TelegramCredentials,
     phone: string,
   ): Promise<{ authorized: boolean }> {
-    const client = this.createClient(credentials);
-    await withTimeout(
-      client.connect(),
-      CONNECT_TIMEOUT_MS,
-      'Could not reach Telegram. Check the internet connection and try again.',
-    );
-    const sent = await withFloodWait(() => client.sendCode({ phone }));
+    const client = await this.connectedClient(credentials);
+    const sent = await client.sendCode({ phone }).catch((error: unknown) => {
+      // Never sleep silently for minutes: tell the user why it is slow.
+      const friendly = describeFloodWait(error);
+      throw friendly ? new Error(friendly) : error;
+    });
     if (!('phoneCodeHash' in sent)) {
       this.account = this.mapAccount(sent);
       return { authorized: true };
@@ -239,9 +269,12 @@ class TelegramService {
     const client = this.requireClient();
     const { phone, phoneCodeHash } = this.pendingPhone;
     try {
-      const user = await withFloodWait(() =>
-        client.signIn({ phone, phoneCodeHash, phoneCode: code }),
-      );
+      const user = await client
+        .signIn({ phone, phoneCodeHash, phoneCode: code })
+        .catch((error: unknown) => {
+          const friendly = describeFloodWait(error);
+          throw friendly ? new Error(friendly) : error;
+        });
       this.account = this.mapAccount(user);
       return { passwordNeeded: false };
     } catch (error) {
@@ -548,6 +581,35 @@ class TelegramService {
     const chat = await this.resolveChat(channelId);
     const message = await withFloodWait(() =>
       this.requireClient().sendText(chat.inputPeer, channelHeaderCaption(header)),
+    );
+    return message.id;
+  }
+
+  /** Newest library selection published by any signed-in device. */
+  async findLibrarySettings(): Promise<LibrarySettings | null> {
+    const results = await withFloodWait(() =>
+      this.requireClient().searchGlobal({
+        query: LIBRARY_SYNC_PREFIX.replace(/:$/, ''),
+        limit: 50,
+      }),
+    );
+    let newest: LibrarySettings | null = null;
+    for (const message of results) {
+      const settings = parseLibrarySettings(message.text);
+      if (!settings) continue;
+      if (!newest || settings.updatedAt > newest.updatedAt) newest = settings;
+    }
+    return newest;
+  }
+
+  /** Publishes the channel selection so the browser and phone share a library. */
+  async publishLibrarySettings(
+    channelId: string,
+    settings: LibrarySettings,
+  ): Promise<number> {
+    const chat = await this.resolveChat(channelId);
+    const message = await withFloodWait(() =>
+      this.requireClient().sendText(chat.inputPeer, librarySyncCaption(settings)),
     );
     return message.id;
   }

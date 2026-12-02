@@ -29,6 +29,8 @@ export type LoginStage =
   | { readonly kind: 'password'; readonly hint?: string }
   | { readonly kind: 'qr'; readonly url: string; readonly expiresAt: number }
   | { readonly kind: 'connecting' }
+  /** Waiting for Telegram to accept the number and send the code. */
+  | { readonly kind: 'sending' }
   | { readonly kind: 'success' }
   | { readonly kind: 'error'; readonly message: string };
 

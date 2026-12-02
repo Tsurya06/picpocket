@@ -26,6 +26,7 @@ import { ChannelPickerModal } from '../../components/ChannelPickerModal';
 import { DateFilter } from '../../components/DateFilter';
 import { TopBar } from '../../components/TopBar';
 import { deleteMediaItems } from '../../lib/media/deletion';
+import type { DeleteProgress } from '../../lib/media/deleteRunner';
 import {
   loadOriginalFile,
   loadThumbnailUri,
@@ -182,6 +183,7 @@ export default function PhotosScreen(): JSX.Element {
   const [dateTo, setDateTo] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState<string | null>(null);
+  const [deleteProgress, setDeleteProgress] = useState<DeleteProgress | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [viewerId, setViewerId] = useState<string | null>(null);
@@ -190,6 +192,7 @@ export default function PhotosScreen(): JSX.Element {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [firstVisibleRow, setFirstVisibleRow] = useState(0);
   const uploadAbort = useRef<AbortController | null>(null);
+  const deleteAbort = useRef<AbortController | null>(null);
 
   const selecting = selectedIds.size > 0;
   const items = timeline.items;
@@ -304,14 +307,25 @@ export default function PhotosScreen(): JSX.Element {
   }, [visible]);
 
   const removeItems = useCallback(
-    async (entries: readonly MediaItem[]): Promise<void> => {
-      if (entries.length === 0) return;
-      const result = await deleteMediaItems(entries, items);
+    async (
+      entries: readonly MediaItem[],
+      options: {
+        onProgress?: (progress: DeleteProgress) => void;
+        signal?: AbortSignal;
+      } = {},
+    ): Promise<boolean> => {
+      if (entries.length === 0) return false;
+      const result = await deleteMediaItems(entries, items, options);
+      if (result.cancelled) {
+        setNote('Deletion cancelled — nothing was removed.');
+        return false;
+      }
       timeline.removeItems(result.removeIds);
       timeline.updateItems(result.updatedItems);
       setNote(
         `Deleted ${result.removeIds.length} item${result.removeIds.length === 1 ? '' : 's'} from the channel.`,
       );
+      return true;
     },
     [items, timeline],
   );
@@ -327,11 +341,29 @@ export default function PhotosScreen(): JSX.Element {
           text: 'Delete',
           style: 'destructive',
           onPress: () => {
+            const controller = new AbortController();
+            deleteAbort.current = controller;
+            setLocalError(null);
             setBulkBusy(`Deleting ${selectedItems.length}…`);
-            void removeItems(selectedItems)
-              .then(clearSelection)
+            setDeleteProgress({
+              phase: 'preparing',
+              done: 0,
+              total: selectedItems.length,
+              canCancel: true,
+            });
+            void removeItems(selectedItems, {
+              signal: controller.signal,
+              onProgress: setDeleteProgress,
+            })
+              .then((completed) => {
+                if (completed) clearSelection();
+              })
               .catch((failure: unknown) => setLocalError(describe(failure)))
-              .finally(() => setBulkBusy(null));
+              .finally(() => {
+                deleteAbort.current = null;
+                setDeleteProgress(null);
+                setBulkBusy(null);
+              });
           },
         },
       ],
@@ -674,22 +706,50 @@ export default function PhotosScreen(): JSX.Element {
       />
 
       {selecting ? (
-        <View style={styles.bulkBar}>
-          <Pressable accessibilityLabel="Cancel selection" onPress={clearSelection} style={styles.bulkClose}>
-            <Feather name="x" size={17} color={palette.muted} />
-          </Pressable>
-          <Text style={styles.bulkText} numberOfLines={1}>
-            {bulkBusy ?? `${selectedItems.length} selected · ${formatBytes(selectedBytes)}`}
-          </Text>
-          <Button
-            label="Download"
-            variant="secondary"
-            small
-            disabled={bulkBusy !== null}
-            onPress={() => void downloadSelected()}
-          />
-          <Button label="Delete" variant="danger" small disabled={bulkBusy !== null} onPress={confirmDelete} />
-        </View>
+        deleteProgress ? (
+          <View style={styles.bulkBar}>
+            <View style={styles.bulkProgress}>
+              <ProgressBar
+                fraction={deleteProgress.done / Math.max(1, deleteProgress.total)}
+                label={
+                  deleteProgress.phase === 'preparing'
+                    ? `Checking ${deleteProgress.done} of ${deleteProgress.total}…`
+                    : `Deleting ${deleteProgress.done} of ${deleteProgress.total}…`
+                }
+              />
+              <Text style={styles.bulkHint}>
+                {deleteProgress.canCancel
+                  ? 'Cancel now and nothing is removed.'
+                  : 'Deleting — this part cannot be undone.'}
+              </Text>
+            </View>
+            {deleteProgress.canCancel ? (
+              <Button
+                label="Cancel"
+                variant="secondary"
+                small
+                onPress={() => deleteAbort.current?.abort()}
+              />
+            ) : null}
+          </View>
+        ) : (
+          <View style={styles.bulkBar}>
+            <Pressable accessibilityLabel="Cancel selection" onPress={clearSelection} style={styles.bulkClose}>
+              <Feather name="x" size={17} color={palette.muted} />
+            </Pressable>
+            <Text style={styles.bulkText} numberOfLines={1}>
+              {bulkBusy ?? `${selectedItems.length} selected · ${formatBytes(selectedBytes)}`}
+            </Text>
+            <Button
+              label="Download"
+              variant="secondary"
+              small
+              disabled={bulkBusy !== null}
+              onPress={() => void downloadSelected()}
+            />
+            <Button label="Delete" variant="danger" small disabled={bulkBusy !== null} onPress={confirmDelete} />
+          </View>
+        )
       ) : null}
 
       {!selecting ? (
@@ -713,7 +773,9 @@ export default function PhotosScreen(): JSX.Element {
           index={viewerIndex}
           onIndexChange={(next) => setViewerId(visible[next]?.id ?? null)}
           onClose={() => setViewerId(null)}
-          onDelete={(item) => removeItems([item])}
+          onDelete={async (item) => {
+            await removeItems([item]);
+          }}
         />
       ) : null}
 
@@ -872,4 +934,6 @@ const createStyles = (colors: Palette) =>
       borderRadius: radius.pill,
     },
     bulkText: { flex: 1, fontSize: 12, fontWeight: '500', color: colors.ink },
+    bulkProgress: { flex: 1 },
+    bulkHint: { marginTop: space(1.5), fontSize: 10, color: colors.muted },
   });

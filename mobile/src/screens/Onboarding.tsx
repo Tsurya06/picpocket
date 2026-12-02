@@ -51,6 +51,7 @@ export function Onboarding(): React.JSX.Element {
     cancelRecoverySetup,
     resetPassphraseWithRecovery,
     resetLocalData,
+    prepareLogin,
     sendLoginCode,
     submitLoginCode,
     submitLoginPassword,
@@ -77,6 +78,12 @@ export function Onboarding(): React.JSX.Element {
   useEffect(() => {
     if (busy) Keyboard.dismiss();
   }, [busy]);
+
+  // Open the Telegram socket while the number is being typed, so tapping
+  // "Send login code" does not wait for a cold connection.
+  useEffect(() => {
+    if (loginStep === 'phone' && method === 'phone') void prepareLogin();
+  }, [loginStep, method, prepareLogin]);
 
   const run = async (action: () => Promise<void>): Promise<void> => {
     setLocalError(null);

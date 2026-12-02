@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChannelSummary } from '../types/media';
 import { getChannelRows, getSetting, putChannelRows, setSetting, type ChannelRow } from '../services/cache/db';
 import { describeError, telegramService } from '../services/telegram/mtprotoClient';
+import { resolveSelection, settingsForSelection } from '../services/telegram/librarySync';
 
 const SELECTION_KEY = 'channels.selected';
+const SELECTION_AT_KEY = 'channels.selectedAt';
 
 const rowToSummary = (row: ChannelRow, selected: ReadonlySet<string>): ChannelSummary => ({
   id: row.id,
@@ -48,9 +50,10 @@ export function useChannelSelector(options: {
     };
   }, []);
 
-  const persist = useCallback((ids: readonly string[]) => {
+  const persist = useCallback((ids: readonly string[], updatedAt = Date.now()) => {
     selectedRef.current = [...ids];
     void setSetting(SELECTION_KEY, [...ids]);
+    void setSetting(SELECTION_AT_KEY, updatedAt);
   }, []);
 
   const applySelection = useCallback(
@@ -63,15 +66,30 @@ export function useChannelSelector(options: {
     [],
   );
 
+  /** Best effort: a read-only channel simply does not receive the message. */
+  const publishSelection = useCallback(
+    async (ids: readonly string[]) => {
+      const target = ids[0] ?? selectedRef.current[0];
+      if (!target) return;
+      const settings = settingsForSelection(
+        ids,
+        (id) => channels.find((channel) => channel.id === id)?.title ?? id,
+      );
+      await telegramService.publishLibrarySettings(target, settings).catch(() => undefined);
+    },
+    [channels],
+  );
+
   const refresh = useCallback(async () => {
     if (!enabled) return;
     setLoading(true);
     setError(null);
 
     try {
-      const [rows, stored] = await Promise.all([
+      const [rows, stored, storedAt] = await Promise.all([
         getChannelRows(),
         getSetting<string[]>(SELECTION_KEY, []),
+        getSetting<number>(SELECTION_AT_KEY, 0),
       ]);
       if (!mountedRef.current) return;
 
@@ -87,13 +105,25 @@ export function useChannelSelector(options: {
       const fresh = await telegramService.listChannels();
       if (!mountedRef.current) return;
 
-      const selection = new Set(selectedRef.current.length > 0 ? selectedRef.current : stored);
+      // A selection published by the phone (or another browser) wins when it
+      // is newer, so both apps open the same library.
+      const remote = await telegramService.findLibrarySettings().catch(() => null);
+      if (!mountedRef.current) return;
+      const resolved = resolveSelection(
+        {
+          ids: selectedRef.current.length > 0 ? selectedRef.current : stored,
+          updatedAt: storedAt,
+        },
+        remote,
+      );
+
+      const selection = new Set(resolved.ids);
       const merged = fresh.map((channel) => ({ ...channel, isSelected: selection.has(channel.id) }));
       const stillValid = merged.filter((channel) => selection.has(channel.id)).map((c) => c.id);
 
       setChannels(merged);
       applySelection(stillValid);
-      persist(stillValid);
+      persist(stillValid, resolved.updatedAt);
       await putChannelRows(merged);
     } catch (caught) {
       if (mountedRef.current) setError(describeError(caught));
@@ -122,8 +152,9 @@ export function useChannelSelector(options: {
         : [...current, id];
       applySelection(next);
       persist(next);
+      void publishSelection(next);
     },
-    [applySelection, persist],
+    [applySelection, persist, publishSelection],
   );
 
   const clearSelection = useCallback(() => {
@@ -144,13 +175,14 @@ export function useChannelSelector(options: {
         applySelection(next);
         persist(next);
         void putChannelRows([created]);
+        void publishSelection(next);
         return created;
       } catch (caught) {
         setError(describeError(caught));
         return null;
       }
     },
-    [applySelection, persist],
+    [applySelection, persist, publishSelection],
   );
 
   const selectedChannels = useMemo(

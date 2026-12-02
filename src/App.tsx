@@ -28,6 +28,7 @@ import { clearThumbnailCache } from './hooks/useThumbnail';
 import { clearFullMediaCache, getFullMediaUrl } from './hooks/useFullMedia';
 import { describeError } from './services/telegram/mtprotoClient';
 import { deleteMediaItems } from './services/media/deletion';
+import type { DeleteProgress } from './services/media/deleteRunner';
 import { filterMedia, groupTimeline } from './lib/timeline';
 import { formatBytes } from './lib/format';
 import { AuthScreen } from './components/AuthScreen';
@@ -128,8 +129,10 @@ export default function App() {
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [bulkNotice, setBulkNotice] = useState<string | null>(null);
   const [bulkDeleteArmed, setBulkDeleteArmed] = useState(false);
+  const [deleteProgress, setDeleteProgress] = useState<DeleteProgress | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const deleteAbortRef = useRef<AbortController | null>(null);
   const photosRef = useRef<HTMLElement | null>(null);
   const autoOpenedRef = useRef(false);
   const dragDepthRef = useRef(0);
@@ -413,20 +416,38 @@ export default function App() {
   const deleteSelected = useCallback(async () => {
     if (selectedItems.length === 0 || bulkBusy) return;
     setBulkError(null);
+    setBulkNotice(null);
     setBulkBusy(`Deleting ${selectedItems.length}…`);
+    setDeleteProgress({
+      phase: 'preparing',
+      done: 0,
+      total: selectedItems.length,
+      canCancel: true,
+    });
+    const controller = new AbortController();
+    deleteAbortRef.current = controller;
     try {
-      const result = await deleteMediaItems(selectedItems, visibleItems);
+      const result = await deleteMediaItems(selectedItems, visibleItems, {
+        signal: controller.signal,
+        onProgress: setDeleteProgress,
+      });
+      if (result.cancelled) {
+        setBulkNotice('Deletion cancelled — nothing was removed.');
+        return;
+      }
       timeline.removeItems(result.removeIds);
       timeline.updateItems(result.updatedItems);
       setLightboxId(null);
-      setBulkBusy(null);
       clearSelection();
     } catch (caught) {
-      setBulkBusy(null);
       setBulkDeleteArmed(false);
       setBulkError(describeError(caught));
+    } finally {
+      deleteAbortRef.current = null;
+      setDeleteProgress(null);
+      setBulkBusy(null);
     }
-  }, [bulkBusy, clearSelection, selectedIds, selectedItems, timeline, visibleItems]);
+  }, [bulkBusy, clearSelection, selectedItems, timeline, visibleItems]);
 
   const handleDelete = useCallback(
     async (item: MediaItem) => {
@@ -793,27 +814,79 @@ export default function App() {
           <div className="pointer-events-auto w-full max-w-md rounded-2xl border border-line bg-elevated/95 shadow-2xl backdrop-blur">
             {bulkDeleteArmed ? (
               <div className="p-3">
-                <p className="text-sm font-medium text-ink">
-                  Delete {selectedItems.length} item{selectedItems.length === 1 ? '' : 's'}?
-                </p>
-                <p className="mt-1 text-[11px] leading-relaxed text-muted">
-                  They are removed from the channel for everyone and cannot be restored.
-                </p>
-                {bulkError ? <p className="mt-2 text-[11px] text-danger">{bulkError}</p> : null}
-                <div className="mt-3 flex justify-end gap-2">
-                  <Button variant="ghost" size="sm" onClick={() => setBulkDeleteArmed(false)}>
-                    Cancel
-                  </Button>
-                  <Button
-                    variant="danger"
-                    size="sm"
-                    onClick={() => void deleteSelected()}
-                    disabled={bulkBusy !== null}
-                    leadingIcon={<Trash2 size={14} />}
-                  >
-                    Delete
-                  </Button>
-                </div>
+                {deleteProgress ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2 text-xs font-medium text-ink">
+                      <span>
+                        {deleteProgress.phase === 'preparing'
+                          ? `Checking ${deleteProgress.done} of ${deleteProgress.total}…`
+                          : `Deleting ${deleteProgress.done} of ${deleteProgress.total}…`}
+                      </span>
+                      <span className="text-muted">
+                        {Math.round(
+                          (deleteProgress.done / Math.max(1, deleteProgress.total)) * 100,
+                        )}
+                        %
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={deleteProgress.total}
+                      aria-valuenow={deleteProgress.done}
+                      className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface"
+                    >
+                      <div
+                        className="h-full rounded-full bg-accent transition-[width]"
+                        style={{
+                          width: `${Math.round(
+                            (deleteProgress.done / Math.max(1, deleteProgress.total)) * 100,
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <p className="mt-2 text-[11px] leading-relaxed text-muted">
+                      {deleteProgress.canCancel
+                        ? 'You can still cancel: nothing is removed until every file is checked.'
+                        : 'Deleting now — this part cannot be undone.'}
+                    </p>
+                    {deleteProgress.canCancel ? (
+                      <div className="mt-3 flex justify-end">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => deleteAbortRef.current?.abort()}
+                        >
+                          Cancel &amp; roll back
+                        </Button>
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    <p className="text-sm font-medium text-ink">
+                      Delete {selectedItems.length} item{selectedItems.length === 1 ? '' : 's'}?
+                    </p>
+                    <p className="mt-1 text-[11px] leading-relaxed text-muted">
+                      They are removed from the channel for everyone and cannot be restored.
+                    </p>
+                    {bulkError ? <p className="mt-2 text-[11px] text-danger">{bulkError}</p> : null}
+                    <div className="mt-3 flex justify-end gap-2">
+                      <Button variant="ghost" size="sm" onClick={() => setBulkDeleteArmed(false)}>
+                        Cancel
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        onClick={() => void deleteSelected()}
+                        disabled={bulkBusy !== null}
+                        leadingIcon={<Trash2 size={14} />}
+                      >
+                        Delete
+                      </Button>
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               <div className="flex items-center gap-2 p-2.5">

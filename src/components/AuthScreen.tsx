@@ -601,6 +601,16 @@ export function AuthScreen({ auth, theme, onToggleTheme }: AuthScreenProps) {
           </>
         ) : null}
 
+        {stage.kind === 'sending' ? (
+          <>
+            <h2 className="text-2xl font-semibold tracking-tight text-ink">Sending your code…</h2>
+            <p className="mt-2 flex items-center gap-2 text-sm text-muted">
+              <Spinner size={15} /> Telegram is preparing the login code. This can take a few
+              seconds.
+            </p>
+          </>
+        ) : null}
+
         {stage.kind === 'error' ? (
           <>
             <h2 className="text-2xl font-semibold tracking-tight text-ink">Sign-in failed</h2>

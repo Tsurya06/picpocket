@@ -31,6 +31,7 @@ import {
   type TelegramCredentials,
 } from '../lib/telegram/service';
 import { appCredentials } from '../lib/telegram/appCredentials';
+import { resolveSelection, settingsForSelection } from '../lib/telegram/librarySync';
 import {
   normalizeMediaSelection,
   NO_MEDIA_SELECTION,
@@ -92,6 +93,8 @@ interface VaultContextValue {
   resetPassphraseWithRecovery: (words: string, passphrase: string) => Promise<boolean>;
   setEncryptUploads: (value: boolean) => void;
   resetLocalData: () => Promise<void>;
+  /** Warms the Telegram socket while the login form is open. */
+  prepareLogin: () => Promise<void>;
   sendLoginCode: (phone: string) => Promise<{ authorized: boolean }>;
   submitLoginCode: (code: string) => Promise<{ passwordNeeded: boolean }>;
   submitLoginPassword: (password: string) => Promise<void>;
@@ -166,8 +169,23 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     return legacy ? [legacy] : [];
   }, []);
 
-  const persistChannels = useCallback(async (next: readonly ChannelChoice[]): Promise<void> => {
-    await setJsonSetting('channels', next);
+  const persistChannels = useCallback(
+    async (next: readonly ChannelChoice[], updatedAt = Date.now()): Promise<void> => {
+      await setJsonSetting('channels', next);
+      await setJsonSetting('channelsSyncedAt', updatedAt);
+    },
+    [],
+  );
+
+  /** Best effort: a channel the account cannot post in simply stays unsynced. */
+  const publishSelection = useCallback(async (next: readonly ChannelChoice[]): Promise<void> => {
+    const target = next[0]?.id;
+    if (!target) return;
+    const settings = settingsForSelection(
+      next.map((choice) => choice.id),
+      (id) => next.find((choice) => choice.id === id)?.title ?? id,
+    );
+    await telegramService.publishLibrarySettings(target, settings).catch(() => undefined);
   }, []);
 
   const loadChannels = useCallback(
@@ -175,11 +193,25 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       const list = await telegramService.listChannels();
       setChannels(list);
       const saved = preferred ?? (await readSavedChannels());
-      const valid = saved.filter((choice) => list.some((entry) => entry.id === choice.id));
+      const savedAt = (await readOr(() => getJsonSetting<number>('channelsSyncedAt'), 0)) ?? 0;
+      // Adopt the newest selection published by any device (browser or phone).
+      const remote = await telegramService.findLibrarySettings().catch(() => null);
+      const resolved = resolveSelection(
+        { ids: saved.map((choice) => choice.id), updatedAt: savedAt },
+        remote,
+      );
+      const valid = resolved.ids
+        .map((id): ChannelChoice | null => {
+          const summary = list.find((entry) => entry.id === id);
+          if (!summary) return null;
+          const known = saved.find((choice) => choice.id === id);
+          return { id, title: known?.title ?? summary.title };
+        })
+        .filter((choice): choice is ChannelChoice => choice !== null);
       if (valid.length > 0) {
         setSelectedChannels(valid);
         setInfo(null);
-        await persistChannels(valid);
+        await persistChannels(valid, resolved.updatedAt);
         return;
       }
       // A chat the account can post to is the best first library.
@@ -194,8 +226,9 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       const choice = { id: fallback.id, title: fallback.title };
       setSelectedChannels([choice]);
       await persistChannels([choice]);
+      void publishSelection([choice]);
     },
-    [persistChannels, readSavedChannels],
+    [persistChannels, publishSelection, readSavedChannels],
   );
 
   const boot = useCallback(async (): Promise<void> => {
@@ -473,6 +506,14 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     }
   }, [loadChannels]);
 
+  const prepareLogin = useCallback(async (): Promise<void> => {
+    try {
+      await telegramService.prepare(await readCredentials());
+    } catch {
+      // Best effort: sendCode retries and surfaces the real error.
+    }
+  }, [readCredentials]);
+
   const sendLoginCode = useCallback(
     async (phone: string): Promise<{ authorized: boolean }> => {
       setBusy(true);
@@ -583,9 +624,10 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         ? current.filter((entry) => entry.id !== choice.id)
         : [...current, choice];
       void persistChannels(next);
+      void publishSelection(next);
       return next;
     });
-  }, [persistChannels]);
+  }, [persistChannels, publishSelection]);
 
   /** Same "new private vault channel" action the web picker offers. */
   const createChannel = useCallback(
@@ -612,6 +654,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
             ? current
             : [...current, choice];
           void persistChannels(next);
+          void publishSelection(next);
           return next;
         });
         return choice;
@@ -622,7 +665,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         setBusy(false);
       }
     },
-    [persistChannels],
+    [persistChannels, publishSelection],
   );
 
   const saveFolder = useCallback(async (choice: FolderChoice | null): Promise<void> => {
@@ -709,6 +752,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       resetPassphraseWithRecovery,
       setEncryptUploads,
       resetLocalData,
+      prepareLogin,
       sendLoginCode,
       submitLoginCode,
       submitLoginPassword,
@@ -753,6 +797,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       resetPassphraseWithRecovery,
       setEncryptUploads,
       resetLocalData,
+      prepareLogin,
       sendLoginCode,
       submitLoginCode,
       submitLoginPassword,
