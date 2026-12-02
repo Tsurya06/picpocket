@@ -3,6 +3,7 @@
  * newest first, with the skipped count for items sealed by another vault.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { mergeTimelineItems, type MergeMode } from '../lib/media/merge';
 import { fetchTimelinePage } from '../lib/media/timeline';
 import type { MediaItem } from '../lib/media/types';
 import { loadTimelineCache, saveTimelineCache } from '../lib/db';
@@ -64,6 +65,15 @@ export function usePhotoTimeline(options: {
   const cursors = useRef(new Map<string, TimelineOffset | null>());
   const generation = useRef(0);
   const busy = useRef(false);
+  /** Which channel set the current items belong to. */
+  const lastKey = useRef<string | null>(null);
+  /**
+   * Items deleted in this session. A page that was already downloading when
+   * the delete committed must not put them back on screen or in the cache.
+   * Cleared when a new fetch starts, which reads the post-delete channel.
+   */
+  const removedIds = useRef(new Set<string>());
+  const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const fetchPage = useCallback(
     async (channelId: string, cursor?: TimelineOffset): Promise<PageResult> => {
@@ -77,23 +87,27 @@ export function usePhotoTimeline(options: {
     [],
   );
 
-  const apply = useCallback((results: readonly PageResult[]) => {
+  const apply = useCallback((results: readonly PageResult[], mode: MergeMode = 'merge') => {
     const incoming: MediaItem[] = [];
+    const failedChannels: string[] = [];
     let firstError: string | null = null;
     let missing = 0;
 
     for (const result of results) {
-      incoming.push(...result.items);
+      for (const item of result.items) {
+        if (!removedIds.current.has(item.id)) incoming.push(item);
+      }
       missing += result.skipped;
-      if (result.error && !firstError) firstError = result.error;
+      if (result.error) {
+        failedChannels.push(result.channelId);
+        if (!firstError) firstError = result.error;
+      }
       cursors.current.set(result.channelId, result.next ?? null);
     }
 
-    const next = commitItems((current) => {
-      const merged = new Map(current.map((item) => [item.id, item]));
-      for (const item of incoming) merged.set(item.id, item);
-      return [...merged.values()].sort((a, b) => b.takenAt - a.takenAt);
-    });
+    const next = commitItems((current) =>
+      mergeTimelineItems(current, incoming, mode, failedChannels),
+    );
 
     // Keep the newest page per channel so the gallery opens offline.
     for (const result of results) {
@@ -102,7 +116,7 @@ export function usePhotoTimeline(options: {
         .slice(0, CACHE_LIMIT);
       void saveTimelineCache(result.channelId, cached).catch(() => undefined);
     }
-    setSkipped((current) => current + missing);
+    setSkipped((current) => (mode === 'merge' ? current + missing : missing));
     setHasMore([...cursors.current.values()].some((cursor) => cursor !== null));
     if (firstError) setError(firstError);
   }, []);
@@ -110,6 +124,7 @@ export function usePhotoTimeline(options: {
   useEffect(() => {
     if (!enabled || ids.length === 0) {
       generation.current += 1;
+      lastKey.current = null;
       cursors.current = new Map();
       commitItems(() => []);
       setSkipped(0);
@@ -124,27 +139,37 @@ export function usePhotoTimeline(options: {
     generation.current = current;
     cursors.current = new Map();
     busy.current = true;
-    commitItems(() => []);
-    setSkipped(0);
+    // A reload keeps the grid on screen; only a different channel set starts
+    // from an empty list. Clearing here made one refresh look like several.
+    const channelChanged = lastKey.current !== key;
+    lastKey.current = key;
+    if (channelChanged) {
+      removedIds.current = new Set();
+      commitItems(() => []);
+      setSkipped(0);
+    }
     setLoading(true);
     setLoadingMore(false);
     setHasMore(false);
     setError(null);
 
-    // Paint the last known page immediately, then refresh from Telegram.
+    // Paint the last known page immediately on a fresh open, then refresh.
     void (async () => {
-      const cached = await Promise.all(
-        ids.map(async (id) => ({ id, items: await loadTimelineCache<MediaItem>(id) })),
-      );
-      if (generation.current !== current) return;
-      const offline = cached
-        .flatMap((entry) => entry.items)
-        .sort((a, b) => b.takenAt - a.takenAt);
-      if (offline.length > 0) commitItems(() => offline);
+      if (channelChanged) {
+        const cached = await Promise.all(
+          ids.map(async (id) => ({ id, items: await loadTimelineCache<MediaItem>(id) })),
+        );
+        if (generation.current !== current) return;
+        const offline = cached
+          .flatMap((entry) => entry.items)
+          .sort((a, b) => b.takenAt - a.takenAt);
+        if (offline.length > 0) commitItems(() => offline);
+      }
 
       const results = await Promise.all(ids.map((id) => fetchPage(id)));
       if (generation.current !== current) return;
-      apply(results);
+      // Replace, not merge: anything Telegram no longer returns was deleted.
+      apply(results, 'replace');
       busy.current = false;
       setLoading(false);
     })();
@@ -172,12 +197,26 @@ export function usePhotoTimeline(options: {
     }
   }, [apply, enabled, fetchPage]);
 
+  // Several things ask for a refresh at once (vault keys, an upload, pull to
+  // refresh). Coalescing them into one fetch stops the grid reloading twice.
   const reload = useCallback(async () => {
-    setReloadToken((value) => value + 1);
+    if (reloadTimer.current) return;
+    reloadTimer.current = setTimeout(() => {
+      reloadTimer.current = null;
+      setReloadToken((value) => value + 1);
+    }, 60);
   }, []);
+
+  useEffect(
+    () => () => {
+      if (reloadTimer.current) clearTimeout(reloadTimer.current);
+    },
+    [],
+  );
 
   const removeItems = useCallback((removing: readonly string[]) => {
     if (removing.length === 0) return;
+    for (const id of removing) removedIds.current.add(id);
     const set = new Set(removing);
     const next = commitItems((current) => current.filter((item) => !set.has(item.id)));
     for (const id of ids) {

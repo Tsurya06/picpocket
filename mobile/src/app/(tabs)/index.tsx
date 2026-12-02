@@ -198,11 +198,18 @@ export default function PhotosScreen(): JSX.Element {
   const selecting = selectedIds.size > 0;
   const items = timeline.items;
 
-  // A channel that just opened changes which items can be read.
+  // A channel that just opened changes which items can be read. Only a new
+  // version triggers a reload: the effect itself re-runs on every render.
+  const handledVaultVersion = useRef(0);
   useEffect(() => {
-    if (vaults.version > 0) void timeline.reload();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [vaults.version]);
+    if (vaults.version <= handledVaultVersion.current) return;
+    handledVaultVersion.current = vaults.version;
+    void timeline.reload();
+  }, [timeline.reload, vaults.version]);
+
+  const handleFolderSynced = useCallback(() => {
+    void timeline.reload();
+  }, [timeline.reload]);
 
   useEffect(() => {
     setSelectedIds(new Set());
@@ -590,7 +597,7 @@ export default function PhotosScreen(): JSX.Element {
             <FolderSyncCard
               channelId={channel?.id ?? null}
               encrypt={encryptUploads}
-              onSynced={() => void timeline.reload()}
+              onSynced={handleFolderSynced}
             />
 
             <ChannelVaultBanner
