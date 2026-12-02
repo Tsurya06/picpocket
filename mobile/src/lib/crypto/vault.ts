@@ -223,6 +223,18 @@ class Vault {
     return openGcm(this.keyFor(channelId), payload.subarray(MAGIC.byteLength));
   }
 
+  /**
+   * One slice of a packed bundle: the same AEAD envelope without the leading
+   * magic, because the bundle index already records the bounds. The web worker
+   * seals slices this way, so reading them needs its own opener.
+   */
+  decryptPacked(payload: Uint8Array, channelId?: string): Uint8Array {
+    if (payload.byteLength <= IV_BYTES) {
+      throw new Error('Packed slice is truncated.');
+    }
+    return openGcm(this.keyFor(channelId), payload);
+  }
+
   /** Database chunks and the manifest use the same envelope as media bytes. */
   encryptChunk(bytes: Uint8Array, channelId?: string): Uint8Array {
     return this.encryptBytes(bytes, channelId);

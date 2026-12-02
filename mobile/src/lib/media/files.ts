@@ -100,7 +100,7 @@ export async function loadThumbnailUri(item: MediaItem): Promise<string | null> 
         slice.byteOffset,
         slice.byteLength,
       );
-      plain = vault.decryptBytes(sealed, item.channelId);
+      plain = vault.decryptPacked(sealed, item.channelId);
     } else {
       const download = await telegramService.downloadThumb(
         item.channelId,
@@ -136,6 +136,16 @@ export interface OriginalFile {
   readonly mimeType: string;
 }
 
+/**
+ * A packed slice has no magic prefix; a standalone upload does. Both carry the
+ * same `[iv][ciphertext + tag]` inside.
+ */
+const openOriginal = (item: MediaItem, sealed: Uint8Array): Uint8Array => {
+  if (item.packed) return vault.decryptPacked(sealed, item.channelId);
+  if (item.source !== 'vault') return sealed;
+  return vault.decryptBytes(sealed, item.channelId);
+};
+
 /** Full original, decrypted into the cache folder for viewing or saving. */
 export async function loadOriginalFile(
   item: MediaItem,
@@ -162,7 +172,20 @@ export async function loadOriginalFile(
     );
   }
 
-  const plain = item.source === 'vault' ? vault.decryptBytes(sealed, item.channelId) : sealed;
+  let plain: Uint8Array;
+  try {
+    plain = openOriginal(item, sealed);
+  } catch (failure) {
+    if (__DEV__) {
+      console.log(
+        `[media] open failed id=${item.id} packed=${String(Boolean(item.packed))} ` +
+          `source=${item.source} sealed=${sealed.byteLength} size=${item.size} ` +
+          `head=${Array.from(sealed.slice(0, 8)).join('.')} ` +
+          `error=${failure instanceof Error ? failure.message : String(failure)}`,
+      );
+    }
+    throw new Error('This item could not be decrypted on this phone.');
+  }
   const uri = await writeFile(cachedDir(Paths.cache, ORIGIN_DIR), name, plain);
   return { uri, mimeType: item.mimeType };
 }
