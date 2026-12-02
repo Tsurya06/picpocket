@@ -569,7 +569,7 @@ export default function PhotosScreen(): JSX.Element {
                   onPress={selectAll}
                   style={styles.iconCircle}
                 >
-                  <Feather name="list" size={15} color={palette.muted} />
+                  <Feather name="check-square" size={15} color={palette.muted} />
                 </Pressable>
               ) : null}
             </View>

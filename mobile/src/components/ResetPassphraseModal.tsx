@@ -14,13 +14,15 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
-import { Button, Label, Notice } from '../ui';
+import { Button, Label, Notice, ProgressBar } from '../ui';
 import { radius, space, useStyles, useTheme, type Palette } from '../theme';
 
 export interface ResetPassphraseModalProps {
   readonly visible: boolean;
   readonly hasRecovery: boolean;
   readonly busy: boolean;
+  /** 0..1 while the new key is derived on this phone; null when idle. */
+  readonly progress?: number | null;
   readonly error: string | null;
   readonly onClose: () => void;
   readonly onReset: (words: string, passphrase: string) => Promise<boolean>;
@@ -31,6 +33,7 @@ export function ResetPassphraseModal({
   visible,
   hasRecovery,
   busy,
+  progress = null,
   error,
   onClose,
   onReset,
@@ -151,6 +154,19 @@ export function ResetPassphraseModal({
               </Text>
 
               {localError ?? error ? <Notice tone="error">{localError ?? error ?? ''}</Notice> : null}
+
+              {busy ? (
+                <ProgressBar
+                  fraction={progress ?? 0}
+                  label={
+                    progress === null
+                      ? 'Recovering the vault key on this phone…'
+                      : progress < 1
+                        ? `Deriving the new passphrase key on this phone… ${Math.round(progress * 100)}%`
+                        : 'Reconnecting Telegram…'
+                  }
+                />
+              ) : null}
 
               <Button
                 label={busy ? 'Recovering vault…' : 'Recover and set new passphrase'}

@@ -473,6 +473,7 @@ export function Onboarding(): React.JSX.Element {
         visible={resetOpen}
         hasRecovery={hasRecovery}
         busy={busy}
+        progress={keyProgress}
         error={error}
         onClose={() => setResetOpen(false)}
         onReset={(words, next) => resetPassphraseWithRecovery(words, next)}

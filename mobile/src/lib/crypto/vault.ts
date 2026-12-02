@@ -158,9 +158,12 @@ class Vault {
   }
 
   /** Seals the current passphrase under a new one, for the recovery reset. */
-  async createPassphraseWrap(newPassphrase: string): Promise<PassphraseWrap> {
+  async createPassphraseWrap(
+    newPassphrase: string,
+    onProgress?: (fraction: number) => void,
+  ): Promise<PassphraseWrap> {
     if (!this.vaultPassphrase) throw new Error('Unlock the vault first.');
-    return wrapPassphrase(this.vaultPassphrase, newPassphrase);
+    return wrapPassphrase(this.vaultPassphrase, newPassphrase, onProgress);
   }
 
   sealVerifier(key: Uint8Array = this.requireKey()): string {

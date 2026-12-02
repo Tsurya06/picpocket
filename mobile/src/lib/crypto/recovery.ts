@@ -115,12 +115,13 @@ export async function recoverVaultKey(
 export async function wrapPassphrase(
   currentPassphrase: string,
   newPassphrase: string,
+  onProgress?: (fraction: number) => void,
 ): Promise<PassphraseWrap> {
   if (newPassphrase.length < 8) {
     throw new Error('Use at least 8 characters for the new passphrase.');
   }
   const salt = randomBytes(SALT_BYTES);
-  const wrappingKey = await deriveKey(newPassphrase, salt);
+  const wrappingKey = await deriveKey(newPassphrase, salt, onProgress ? { onProgress } : {});
   const sealed = sealGcm(wrappingKey, utf8ToBytes(currentPassphrase));
   return {
     v: 1,

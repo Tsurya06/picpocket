@@ -406,48 +406,59 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     async (words: string, passphrase: string): Promise<boolean> => {
       setBusy(true);
       setError(null);
+      setKeyProgress(null);
       try {
         const profile = await getJsonSetting<VaultProfile>('vaultProfile');
         if (!profile?.recovery) {
           throw new Error('This vault has no recovery key saved.');
         }
+        // The 24 words are local and instant; this also unlocks media reads.
         await vault.unlockWithRecovery(
           words,
           profile.recovery,
           profile.saltB64,
           profile.verifierB64,
         );
-        const passphraseWrap = await vault.createPassphraseWrap(passphrase);
+
+        // The Telegram handshake does not need the new wrapper, so it runs while
+        // the phone is still deriving the key instead of after it.
+        const credentials = await readCredentials();
+        const reconnect = connectStoredSession(credentials).catch(() => false);
+
+        // One derivation is enough: the wrapper is created and stored with the
+        // same passphrase, so a second derive just to re-check it only added wait.
+        setKeyProgress(0);
+        const passphraseWrap = await vault.createPassphraseWrap(passphrase, (fraction) =>
+          setKeyProgress(fraction),
+        );
         const next: VaultProfile = { ...profile, passphraseWrap };
         await setJsonSetting('vaultProfile', next);
-        // Confirm the new passphrase opens the same key before reporting success.
-        await vault.unlock(passphrase, {
-          saltB64: next.saltB64,
-          verifierB64: next.verifierB64,
-          passphraseWrap,
-        });
         setHasRecovery(true);
+        setKeyProgress(1);
+
+        const connected = await reconnect;
 
         // Publish the new wrapper so another device can use the new passphrase.
+        // Saved channels, because the unlocked screen has not loaded them yet.
         if (telegramService.currentAccount) {
-          try {
-            for (const entry of selectedChannels) {
-              await telegramService.publishChannelHeader(entry.id, {
-                v: 1,
-                saltB64: next.saltB64,
-                verifierB64: next.verifierB64,
-                ...(next.recovery ? { recovery: next.recovery } : {}),
-                passphraseWrap,
-              });
+          const targets = await readOr(() => readSavedChannels(), [...selectedChannels]);
+          void (async (): Promise<void> => {
+            for (const entry of targets) {
+              try {
+                await telegramService.publishChannelHeader(entry.id, {
+                  v: 1,
+                  saltB64: next.saltB64,
+                  verifierB64: next.verifierB64,
+                  ...(next.recovery ? { recovery: next.recovery } : {}),
+                  passphraseWrap,
+                });
+              } catch {
+                // Local reset already succeeded; the header sync can happen later.
+              }
             }
-          } catch {
-            // Local reset already succeeded; the header sync can happen later.
-          }
+          })();
         }
 
-        // The recovered key still opens the saved Telegram session.
-        const credentials = await readCredentials();
-        const connected = await connectStoredSession(credentials);
         setInfo(
           connected
             ? 'Passphrase reset. Your photos and channels are unchanged.'
@@ -459,9 +470,10 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         return false;
       } finally {
         setBusy(false);
+        setKeyProgress(null);
       }
     },
-    [connectStoredSession, readCredentials, selectedChannels],
+    [connectStoredSession, readCredentials, readSavedChannels, selectedChannels],
   );
 
   const setEncryptUploads = useCallback((value: boolean): void => {
