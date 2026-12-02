@@ -1,16 +1,21 @@
 /**
- * The web TopBar, ported: full-width search with a hamburger menu on phones.
- * The drawer holds the account card, Settings and the vault switcher. Hidden
- * on the WhatsApp tab, where a simple brand row is shown instead.
+ * Top bar: full-width search with a menu button that opens a side drawer,
+ * following the Google Photos / Material pattern — a full-height panel that
+ * covers the left side instead of a panel floating over the gallery.
+ *
+ * The drawer holds the account, the vault switcher and Settings. Hidden on the
+ * WhatsApp tab, where a simple brand row is shown instead.
  */
-import { useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import {
+  Animated,
   Modal,
   Pressable,
   StyleSheet,
   Text,
   TextInput,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
@@ -42,12 +47,31 @@ export function TopBar({
   const styles = useStyles(createStyles);
   const { palette } = useTheme();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
   const [menuOpen, setMenuOpen] = useState(false);
+
+  const drawerWidth = Math.min(330, Math.round(width * 0.86));
+  const slide = useRef(new Animated.Value(-1)).current;
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    slide.setValue(-1);
+    Animated.timing(slide, {
+      toValue: 0,
+      duration: 220,
+      useNativeDriver: true,
+    }).start();
+  }, [menuOpen, slide]);
 
   const open = (action: () => void): void => {
     setMenuOpen(false);
     action();
   };
+
+  const translateX = slide.interpolate({
+    inputRange: [-1, 0],
+    outputRange: [-drawerWidth, 0],
+  });
 
   return (
     <View style={[styles.bar, { paddingTop: insets.top + space(2) }]}>
@@ -87,11 +111,11 @@ export function TopBar({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={menuOpen ? 'Close menu' : 'Open menu'}
-          onPress={() => setMenuOpen((current) => !current)}
-          style={styles.menuButton}
+          onPress={() => setMenuOpen(true)}
+          style={({ pressed }) => [styles.menuButton, pressed && { opacity: 0.7 }]}
         >
-          <Feather name={menuOpen ? 'x' : 'menu'} size={20} color={palette.ink} />
-          {syncing && !menuOpen ? <View style={styles.syncDot} /> : null}
+          <Feather name="menu" size={20} color={palette.ink} />
+          {syncing ? <View style={styles.syncDot} /> : null}
         </Pressable>
       </View>
 
@@ -99,55 +123,114 @@ export function TopBar({
         visible={menuOpen}
         transparent
         animationType="fade"
+        statusBarTranslucent
+        navigationBarTranslucent
         onRequestClose={() => setMenuOpen(false)}
       >
-        <Pressable style={styles.backdrop} onPress={() => setMenuOpen(false)}>
-          <Pressable
-            style={[styles.drawer, { marginTop: insets.top + 52 }]}
-            onPress={() => undefined}
+        <View style={styles.overlay}>
+          <Animated.View
+            style={[
+              styles.drawer,
+              {
+                width: drawerWidth,
+                paddingTop: insets.top + space(3),
+                paddingBottom: insets.bottom + space(4),
+                transform: [{ translateX }],
+              },
+            ]}
           >
-            <View style={styles.accountCard}>
-              <View style={styles.accountText}>
-                <View style={styles.avatar}>
-                  <Text style={styles.avatarText}>{initialOf(accountName)}</Text>
-                  {syncing ? <View style={styles.avatarDot} /> : null}
+            <View style={styles.drawerHeader}>
+              <View style={styles.drawerBrand}>
+                <View style={styles.brandBadge}>
+                  <Feather name="folder" size={16} color={palette.accentInk} />
                 </View>
-                <View style={styles.accountCopy}>
-                  <Text style={styles.accountName} numberOfLines={1}>
-                    {accountName}
-                  </Text>
-                  <Text style={styles.accountMeta}>
-                    {syncing ? 'Syncing changes…' : 'MTProto Connected'}
-                  </Text>
-                </View>
+                <Text style={styles.drawerTitle}>PicPocket</Text>
               </View>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Settings"
-                onPress={() => open(onOpenSettings)}
-                style={styles.settingsButton}
+                accessibilityLabel="Close menu"
+                onPress={() => setMenuOpen(false)}
+                style={styles.closeButton}
               >
-                <Feather name="settings" size={13} color={palette.muted} />
-                <Text style={styles.settingsLabel}>Settings</Text>
+                <Feather name="x" size={20} color={palette.muted} />
               </Pressable>
             </View>
 
+            <View style={styles.account}>
+              <View style={styles.avatar}>
+                <Text style={styles.avatarText}>{initialOf(accountName)}</Text>
+              </View>
+              <View style={styles.accountCopy}>
+                <Text style={styles.accountName} numberOfLines={1}>
+                  {accountName}
+                </Text>
+                <View style={styles.statusRow}>
+                  <View
+                    style={[
+                      styles.statusDot,
+                      { backgroundColor: syncing ? palette.accent : palette.success },
+                    ]}
+                  />
+                  <Text style={styles.accountMeta} numberOfLines={1}>
+                    {syncing ? 'Syncing changes…' : 'Telegram connected'}
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            <Text style={styles.section}>VAULT</Text>
+
             <Pressable
               accessibilityRole="button"
+              accessibilityLabel={`Switch vault, current ${vaultLabel}`}
               onPress={() => open(onOpenChannels)}
-              style={styles.vaultRow}
+              style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
             >
-              <Feather name="folder" size={18} color={palette.accent} />
-              <View style={styles.accountCopy}>
-                <Text style={styles.vaultLabel}>Selected Vault</Text>
-                <Text style={styles.vaultName} numberOfLines={1}>
+              <View style={styles.itemIcon}>
+                <Feather name="folder" size={17} color={palette.accent} />
+              </View>
+              <View style={styles.itemCopy}>
+                <Text style={styles.itemTitle} numberOfLines={1}>
                   {vaultLabel}
                 </Text>
+                <Text style={styles.itemHint}>Tap to switch vault</Text>
               </View>
-              <Text style={styles.switchLabel}>Switch</Text>
+              <Feather name="chevron-right" size={18} color={palette.muted} />
             </Pressable>
-          </Pressable>
-        </Pressable>
+
+            <View style={styles.divider} />
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Settings"
+              onPress={() => open(onOpenSettings)}
+              style={({ pressed }) => [styles.item, pressed && styles.itemPressed]}
+            >
+              <View style={styles.itemIcon}>
+                <Feather name="settings" size={17} color={palette.accent} />
+              </View>
+              <View style={styles.itemCopy}>
+                <Text style={styles.itemTitle}>Settings</Text>
+                <Text style={styles.itemHint}>Account, channels, theme</Text>
+              </View>
+              <Feather name="chevron-right" size={18} color={palette.muted} />
+            </Pressable>
+
+            <View style={styles.drawerFooter}>
+              <Feather name="lock" size={12} color={palette.muted} />
+              <Text style={styles.footerText}>
+                Photos stay encrypted in your own Telegram channels.
+              </Text>
+            </View>
+          </Animated.View>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Close menu"
+            onPress={() => setMenuOpen(false)}
+            style={styles.scrim}
+          />
+        </View>
       </Modal>
     </View>
   );
@@ -168,7 +251,7 @@ const createStyles = (colors: Palette) =>
       flexDirection: 'row',
       alignItems: 'center',
       gap: space(2.5),
-      minHeight: 42,
+      minHeight: 44,
       paddingHorizontal: space(3.5),
       borderRadius: radius.pill,
       backgroundColor: colors.surface,
@@ -185,8 +268,8 @@ const createStyles = (colors: Palette) =>
     },
     brandName: { fontSize: 15, fontWeight: '600', color: colors.ink },
     menuButton: {
-      width: 42,
-      height: 42,
+      width: 44,
+      height: 44,
       borderRadius: radius.pill,
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: colors.border,
@@ -196,80 +279,96 @@ const createStyles = (colors: Palette) =>
     },
     syncDot: {
       position: 'absolute',
-      top: 5,
-      right: 5,
+      top: 7,
+      right: 7,
       width: 8,
       height: 8,
       borderRadius: 4,
       backgroundColor: colors.accent,
     },
-    backdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)' },
+
+    overlay: { flex: 1, flexDirection: 'row', backgroundColor: 'rgba(0,0,0,0.5)' },
     drawer: {
-      gap: space(3),
-      paddingHorizontal: space(3),
-      paddingBottom: space(3),
+      height: '100%',
+      paddingHorizontal: space(4),
       backgroundColor: colors.elevated,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: colors.border,
+      borderTopRightRadius: radius.lg,
+      borderBottomRightRadius: radius.lg,
+      gap: space(2),
     },
-    accountCard: {
+    scrim: { flex: 1, height: '100%' },
+    drawerHeader: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      gap: space(3),
-      padding: space(3),
-      borderRadius: radius.lg,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: colors.border,
-      backgroundColor: colors.surface,
+      marginBottom: space(3),
     },
-    accountText: { flexDirection: 'row', alignItems: 'center', gap: space(3), flex: 1 },
-    accountCopy: { flex: 1, gap: 2 },
-    avatar: {
-      width: 40,
-      height: 40,
+    drawerBrand: { flexDirection: 'row', alignItems: 'center', gap: space(2.5) },
+    drawerTitle: { fontSize: 17, fontWeight: '700', color: colors.ink },
+    closeButton: {
+      width: 36,
+      height: 36,
       borderRadius: radius.pill,
       alignItems: 'center',
       justifyContent: 'center',
-      backgroundColor: colors.accent,
     },
-    avatarText: { color: colors.accentInk, fontSize: 15, fontWeight: '700' },
-    avatarDot: {
-      position: 'absolute',
-      top: -1,
-      right: -1,
-      width: 10,
-      height: 10,
-      borderRadius: 5,
-      backgroundColor: colors.accent,
-      borderWidth: 2,
-      borderColor: colors.surface,
-    },
-    accountName: { fontSize: 14, fontWeight: '600', color: colors.ink },
-    accountMeta: { fontSize: 11, color: colors.muted },
-    settingsButton: {
+    account: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: space(1.5),
-      paddingHorizontal: space(2.5),
+      gap: space(3),
       paddingVertical: space(2),
-      borderRadius: radius.sm,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: colors.border,
-      backgroundColor: colors.bg,
     },
-    settingsLabel: { fontSize: 11, fontWeight: '500', color: colors.ink },
-    vaultRow: {
+    avatar: {
+      width: 46,
+      height: 46,
+      borderRadius: radius.pill,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.accentSoft,
+    },
+    avatarText: { color: colors.accent, fontSize: 17, fontWeight: '700' },
+    accountCopy: { flex: 1, gap: 3 },
+    accountName: { fontSize: 16, fontWeight: '600', color: colors.ink },
+    statusRow: { flexDirection: 'row', alignItems: 'center', gap: space(1.5) },
+    statusDot: { width: 7, height: 7, borderRadius: 3.5 },
+    accountMeta: { fontSize: 12, color: colors.muted, flexShrink: 1 },
+    section: {
+      marginTop: space(2),
+      marginBottom: space(1),
+      fontSize: 11,
+      fontWeight: '700',
+      letterSpacing: 0.8,
+      color: colors.muted,
+    },
+    item: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: space(2.5),
-      padding: space(3),
+      gap: space(3),
+      paddingVertical: space(3),
+      paddingHorizontal: space(2),
+      marginHorizontal: -space(2),
       borderRadius: radius.md,
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: colors.border,
-      backgroundColor: colors.surface,
+      minHeight: 60,
     },
-    vaultLabel: { fontSize: 11, fontWeight: '500', color: colors.muted },
-    vaultName: { fontSize: 14, fontWeight: '500', color: colors.ink },
-    switchLabel: { fontSize: 12, fontWeight: '600', color: colors.accent },
+    itemPressed: { backgroundColor: colors.surface },
+    itemIcon: {
+      width: 38,
+      height: 38,
+      borderRadius: radius.sm,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.accentSoft,
+    },
+    itemCopy: { flex: 1, gap: 2 },
+    itemTitle: { fontSize: 15, fontWeight: '600', color: colors.ink },
+    itemHint: { fontSize: 12, color: colors.muted },
+    divider: { height: StyleSheet.hairlineWidth, backgroundColor: colors.border, marginVertical: space(1) },
+    drawerFooter: {
+      marginTop: 'auto',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: space(2),
+      paddingTop: space(4),
+    },
+    footerText: { flex: 1, fontSize: 11, lineHeight: 16, color: colors.muted },
   });

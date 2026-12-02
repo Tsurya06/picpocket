@@ -12,12 +12,12 @@ import {
   Animated,
   Image,
   Modal,
-  PanResponder,
   Pressable,
   StyleSheet,
   Text,
   View,
   useWindowDimensions,
+  type GestureResponderEvent,
 } from 'react-native';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import Feather from '@expo/vector-icons/Feather';
@@ -104,6 +104,44 @@ interface Zoom {
   readonly x: Animated.Value;
   readonly y: Animated.Value;
 }
+
+interface TouchPoint {
+  readonly pageX: number;
+  readonly pageY: number;
+}
+
+interface PinchBase {
+  readonly distance: number;
+  readonly scale: number;
+  readonly midX: number;
+  readonly midY: number;
+  readonly offsetX: number;
+  readonly offsetY: number;
+}
+
+type GestureMode = 'idle' | 'swipe' | 'pan' | 'pinch';
+
+interface Gesture {
+  mode: GestureMode;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastTime: number;
+  startTime: number;
+  moved: boolean;
+  velocity: number;
+}
+
+const idleGesture: Gesture = {
+  mode: 'idle',
+  startX: 0,
+  startY: 0,
+  lastX: 0,
+  lastTime: 0,
+  startTime: 0,
+  moved: false,
+  velocity: 0,
+};
 
 interface PageProps {
   readonly item: MediaItem;
@@ -207,9 +245,10 @@ export function MediaViewer({
   const dragStartRef = useRef({ x: 0, y: 0 });
   /** Where the strip actually sits, so grabbing it mid-animation never jumps. */
   const scrollBaseRef = useRef(index * width);
-  const pinchRef = useRef<{ distance: number; scale: number } | null>(null);
-  const movedRef = useRef(false);
-  const tapStartRef = useRef(0);
+  const pinchRef = useRef<PinchBase | null>(null);
+  /** Multi-touch is tracked from raw touch events: PanResponder drops fingers
+   * that land after the gesture started, which is why pinch never fired. */
+  const gestureRef = useRef<Gesture>({ ...idleGesture });
   const lastTapRef = useRef(0);
   const tapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -299,106 +338,169 @@ export function MediaViewer({
     [index, items.length, onIndexChange, scroll, width],
   );
 
-  const responder = useMemo(
-    () =>
-      PanResponder.create({
-        // Photos are claimed straight away so a tap, a double tap and a pinch
-        // all reach this responder instead of the image underneath it.
-        onStartShouldSetPanResponder: () => item?.kind === 'photo',
-        onMoveShouldSetPanResponder: (_event, gesture) => {
-          if (item?.kind === 'photo') return true;
-          return Math.abs(gesture.dx) > 10 && Math.abs(gesture.dx) > Math.abs(gesture.dy);
-        },
-        onPanResponderGrant: (event) => {
-          movedRef.current = false;
-          tapStartRef.current = Date.now();
-          dragStartRef.current = { ...offsetRef.current };
-          scroll.stopAnimation((value) => {
-            scrollBaseRef.current = typeof value === 'number' ? value : index * width;
-          });
-          const touches = event.nativeEvent.touches;
-          if (touches.length >= 2) {
-            const [a, b] = touches;
-            if (a && b) {
-              pinchRef.current = {
-                distance: Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY),
-                scale: scaleRef.current,
-              };
-            }
-          }
-        },
-        onPanResponderMove: (event, gesture) => {
-          if (Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6) movedRef.current = true;
-
-          const touches = event.nativeEvent.touches;
-          if (touches.length >= 2) {
-            const [a, b] = touches;
-            if (!a || !b) return;
-            const distance = Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
-            if (!pinchRef.current) {
-              pinchRef.current = { distance, scale: scaleRef.current };
-              return;
-            }
-            const next = clamp(
-              pinchRef.current.scale * (distance / pinchRef.current.distance),
-              1,
-              MAX_SCALE,
-            );
-            scaleRef.current = next;
-            zoomScale.setValue(next);
-            const bounds = maxOffset(next);
-            zoomX.setValue(clamp(offsetRef.current.x, -bounds.x, bounds.x));
-            zoomY.setValue(clamp(offsetRef.current.y, -bounds.y, bounds.y));
-            return;
-          }
-
-          if (pinchRef.current) return;
-
-          if (scaleRef.current > 1) {
-            const bounds = maxOffset(scaleRef.current);
-            const next = {
-              x: clamp(dragStartRef.current.x + gesture.dx, -bounds.x, bounds.x),
-              y: clamp(dragStartRef.current.y + gesture.dy, -bounds.y, bounds.y),
-            };
-            offsetRef.current = next;
-            zoomX.setValue(next.x);
-            zoomY.setValue(next.y);
-            return;
-          }
-
-          // Drag the strip itself: the neighbouring photo moves in with the
-          // finger, exactly like a native gallery.
-          const min = Math.max(0, (index - 1) * width);
-          const max = Math.min((items.length - 1) * width, (index + 1) * width);
-          let next = scrollBaseRef.current - gesture.dx;
-          if (next < min) next = min - (min - next) * 0.35;
-          if (next > max) next = max + (next - max) * 0.35;
-          scroll.setValue(next);
-        },
-        onPanResponderRelease: (_event, gesture) => {
-          const wasPinch = pinchRef.current !== null;
-          pinchRef.current = null;
-          if (wasPinch) return;
-          if (scaleRef.current > 1) return;
-          if (!movedRef.current && Date.now() - tapStartRef.current < 350) {
-            handleTap();
-            return;
-          }
-          settle(gesture.dx, gesture.vx);
-        },
-        onPanResponderTerminate: () => {
-          pinchRef.current = null;
-          if (scaleRef.current <= 1) {
-            Animated.spring(scroll, {
-              toValue: index * width,
-              useNativeDriver: true,
-              bounciness: 0,
-            }).start();
-          }
-        },
-      }),
-    [handleTap, index, items.length, item?.kind, maxOffset, scroll, settle, width, zoomScale, zoomX, zoomY],
+  const beginSingleTouch = useCallback(
+    (pageX: number, pageY: number): void => {
+      dragStartRef.current = { ...offsetRef.current };
+      const now = Date.now();
+      gestureRef.current = {
+        mode: scaleRef.current > 1 ? 'pan' : 'idle',
+        startX: pageX,
+        startY: pageY,
+        lastX: pageX,
+        lastTime: now,
+        startTime: now,
+        moved: false,
+        velocity: 0,
+      };
+      scroll.stopAnimation((value) => {
+        scrollBaseRef.current = typeof value === 'number' ? value : index * width;
+      });
+    },
+    [index, scroll, width],
   );
+
+  const startPinch = useCallback((a: TouchPoint, b: TouchPoint): void => {
+    pinchRef.current = {
+      distance: Math.max(1, Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY)),
+      scale: scaleRef.current,
+      midX: (a.pageX + b.pageX) / 2,
+      midY: (a.pageY + b.pageY) / 2,
+      offsetX: offsetRef.current.x,
+      offsetY: offsetRef.current.y,
+    };
+    gestureRef.current.mode = 'pinch';
+    gestureRef.current.moved = true;
+  }, []);
+
+  const onTouchStart = (event: GestureResponderEvent): void => {
+    const [a, b] = event.nativeEvent.touches;
+    if (a && b) {
+      startPinch(a, b);
+      return;
+    }
+    if (a) beginSingleTouch(a.pageX, a.pageY);
+  };
+
+  const onTouchMove = (event: GestureResponderEvent): void => {
+    const [a, b] = event.nativeEvent.touches;
+    const gesture = gestureRef.current;
+
+    // Two fingers: pinch to zoom, and drag the picture with the midpoint.
+    if (a && b) {
+      if (gesture.mode !== 'pinch' || !pinchRef.current) startPinch(a, b);
+      const base = pinchRef.current;
+      if (!base) return;
+      const distance = Math.max(1, Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY));
+      const next = clamp(base.scale * (distance / base.distance), 1, MAX_SCALE);
+      scaleRef.current = next;
+      zoomScale.setValue(next);
+      if (next <= 1) {
+        offsetRef.current = { x: 0, y: 0 };
+        zoomX.setValue(0);
+        zoomY.setValue(0);
+        return;
+      }
+      const bounds = maxOffset(next);
+      const midX = (a.pageX + b.pageX) / 2;
+      const midY = (a.pageY + b.pageY) / 2;
+      const nextOffset = {
+        x: clamp(base.offsetX + (midX - base.midX), -bounds.x, bounds.x),
+        y: clamp(base.offsetY + (midY - base.midY), -bounds.y, bounds.y),
+      };
+      offsetRef.current = nextOffset;
+      zoomX.setValue(nextOffset.x);
+      zoomY.setValue(nextOffset.y);
+      return;
+    }
+
+    pinchRef.current = null;
+    const touch = a;
+    if (!touch) return;
+
+    const dx = touch.pageX - gesture.startX;
+    const dy = touch.pageY - gesture.startY;
+    const now = Date.now();
+    gesture.velocity = (touch.pageX - gesture.lastX) / Math.max(1, now - gesture.lastTime);
+    gesture.lastX = touch.pageX;
+    gesture.lastTime = now;
+
+    if (!gesture.moved && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) {
+      gesture.moved = true;
+      if (gesture.mode === 'idle') gesture.mode = scaleRef.current > 1 ? 'pan' : 'swipe';
+    }
+    if (!gesture.moved) return;
+
+    if (gesture.mode === 'pan' && scaleRef.current > 1) {
+      const bounds = maxOffset(scaleRef.current);
+      const next = {
+        x: clamp(dragStartRef.current.x + dx, -bounds.x, bounds.x),
+        y: clamp(dragStartRef.current.y + dy, -bounds.y, bounds.y),
+      };
+      offsetRef.current = next;
+      zoomX.setValue(next.x);
+      zoomY.setValue(next.y);
+      return;
+    }
+
+    if (scaleRef.current > 1) return;
+
+    // Drag the strip itself: the neighbouring photo moves in with the finger,
+    // exactly like a native gallery.
+    const min = Math.max(0, (index - 1) * width);
+    const max = Math.min((items.length - 1) * width, (index + 1) * width);
+    let next = scrollBaseRef.current - dx;
+    if (next < min) next = min - (min - next) * 0.35;
+    if (next > max) next = max + (next - max) * 0.35;
+    scroll.setValue(next);
+  };
+
+  const onTouchEnd = (event: GestureResponderEvent): void => {
+    const gesture = gestureRef.current;
+    const [a, b] = event.nativeEvent.touches;
+
+    if (a && b) {
+      pinchRef.current = null;
+      startPinch(a, b);
+      return;
+    }
+
+    if (gesture.mode === 'pinch') {
+      pinchRef.current = null;
+      if (a) beginSingleTouch(a.pageX, a.pageY);
+      else gesture.mode = 'idle';
+      return;
+    }
+
+    // Another finger is still down: the gesture is not over yet.
+    if (a) return;
+
+    pinchRef.current = null;
+    const lifted = event.nativeEvent.changedTouches[0];
+    const dx = (lifted?.pageX ?? gesture.lastX) - gesture.startX;
+    const wasMoved = gesture.moved;
+    const velocity = gesture.velocity;
+    const quick = Date.now() - gesture.startTime < 350;
+    gestureRef.current = { ...idleGesture };
+
+    if (!wasMoved && quick) {
+      if (item?.kind === 'photo') handleTap();
+      return;
+    }
+    if (scaleRef.current > 1) return;
+    settle(dx, velocity);
+  };
+
+  const onTouchCancel = (): void => {
+    pinchRef.current = null;
+    gestureRef.current = { ...idleGesture };
+    if (scaleRef.current <= 1) {
+      Animated.spring(scroll, {
+        toValue: index * width,
+        useNativeDriver: true,
+        bounciness: 0,
+      }).start();
+    }
+  };
 
   if (!item) return null;
 
@@ -451,7 +553,13 @@ export function MediaViewer({
       presentationStyle="overFullScreen"
     >
       <View style={styles.stage}>
-        <View style={styles.body} {...responder.panHandlers}>
+        <View
+          style={styles.body}
+          onTouchStart={onTouchStart}
+          onTouchMove={onTouchMove}
+          onTouchEnd={onTouchEnd}
+          onTouchCancel={onTouchCancel}
+        >
           <Animated.View
             style={[StyleSheet.absoluteFill, { transform: [{ translateX: Animated.multiply(scroll, -1) }] }]}
           >
