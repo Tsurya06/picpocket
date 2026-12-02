@@ -1,9 +1,11 @@
 /**
- * Full screen photo/video/file viewer, modelled on the web lightbox: swipe to
- * move between items, arrows, pinch or double-tap zoom, save original, delete
- * from the channel, download progress.
+ * Full screen photo/video viewer that behaves like a phone gallery: the pages
+ * sit side by side, so swiping drags the next photo in with your finger instead
+ * of sliding one picture off an empty stage. Pinch or double-tap to zoom, tap
+ * once to hide everything but the photo. Videos and files keep their own
+ * controls and can still be swiped between.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,6 +17,7 @@ import {
   StyleSheet,
   Text,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import Feather from '@expo/vector-icons/Feather';
@@ -39,7 +42,7 @@ const formatDate = (value: number): string =>
   });
 
 const MAX_SCALE = 4;
-const SWIPE_THRESHOLD = 70;
+const DOUBLE_TAP_SCALE = 2.4;
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, value));
 
@@ -49,6 +52,119 @@ function VideoStage({ uri }: { uri: string }): React.JSX.Element {
     instance.play();
   });
   return <VideoView player={player} style={videoStyles.video} nativeControls contentFit="contain" />;
+}
+
+interface Loaded {
+  readonly loading: boolean;
+  readonly file: OriginalFile | null;
+  readonly error: string | null;
+  readonly progress: number;
+}
+
+const emptyLoaded: Loaded = { loading: false, file: null, error: null, progress: 0 };
+
+/** Downloads (and decrypts) one item, once per id, showing progress only where asked. */
+function useOriginal(item: MediaItem, live: boolean): Loaded {
+  const [state, setState] = useState<Loaded>({ ...emptyLoaded, loading: true });
+  // Becoming the visible page must not re-run the load (and flash a spinner):
+  // only the progress reporting follows the `live` flag.
+  const liveRef = useRef(live);
+  liveRef.current = live;
+
+  useEffect(() => {
+    let alive = true;
+    setState({ ...emptyLoaded, loading: true });
+    void loadOriginalFile(item, (fraction) => {
+      if (alive && liveRef.current) {
+        setState((current) => ({ ...current, progress: fraction }));
+      }
+    })
+      .then((file) => {
+        if (alive) setState({ loading: false, file, error: null, progress: 1 });
+      })
+      .catch((failure: unknown) => {
+        if (!alive) return;
+        setState({
+          loading: false,
+          file: null,
+          error: failure instanceof Error ? failure.message : 'Could not open this item.',
+          progress: 0,
+        });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [item]);
+
+  return state;
+}
+
+interface Zoom {
+  readonly scale: Animated.Value;
+  readonly x: Animated.Value;
+  readonly y: Animated.Value;
+}
+
+interface PageProps {
+  readonly item: MediaItem;
+  readonly left: number;
+  readonly width: number;
+  readonly height: number;
+  readonly current: boolean;
+  readonly zoom: Zoom;
+}
+
+function ViewerPage({ item, left, width, height, current, zoom }: PageProps): React.JSX.Element {
+  const styles = useStyles(createStyles);
+  const { loading, file, error, progress } = useOriginal(item, current);
+
+  return (
+    <View style={[styles.page, { left, width, height }]}>
+      {loading ? (
+        <View style={styles.center}>
+          <ActivityIndicator color="#ffffff" />
+          <Text style={styles.status}>
+            {item.source === 'vault' ? 'Downloading & decrypting…' : 'Downloading…'}
+            {progress > 0 ? ` ${Math.round(progress * 100)}%` : ''}
+          </Text>
+        </View>
+      ) : null}
+
+      {error ? (
+        <View style={styles.center}>
+          <Feather name="image" size={26} color="rgba(255,255,255,0.6)" />
+          <Text style={styles.status}>{error}</Text>
+        </View>
+      ) : null}
+
+      {file && item.kind === 'photo' ? (
+        current ? (
+          <Animated.Image
+            source={{ uri: file.uri }}
+            style={[
+              styles.image,
+              { width, height, transform: [{ translateX: zoom.x }, { translateY: zoom.y }, { scale: zoom.scale }] },
+            ]}
+            resizeMode="contain"
+          />
+        ) : (
+          <Image source={{ uri: file.uri }} style={[styles.image, { width, height }]} resizeMode="contain" />
+        )
+      ) : null}
+
+      {file && item.kind === 'video' && current ? <VideoStage uri={file.uri} /> : null}
+
+      {file && item.kind === 'file' ? (
+        <View style={styles.fileCard}>
+          <Feather name="file" size={30} color="#ffffff" />
+          <Text style={styles.fileName}>{item.fileName}</Text>
+          <Text style={styles.status}>
+            {item.mimeType || 'application/octet-stream'} · {formatBytes(item.size)}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
 }
 
 export interface MediaViewerProps {
@@ -67,83 +183,139 @@ export function MediaViewer({
   onDelete,
 }: MediaViewerProps): React.JSX.Element | null {
   const styles = useStyles(createStyles);
+  const { width, height } = useWindowDimensions();
   const item = items[index] ?? null;
-  const [file, setFile] = useState<OriginalFile | null>(null);
-  const [progress, setProgress] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [chromeVisible, setChromeVisible] = useState(true);
   const [note, setNote] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [scale, setScale] = useState(1);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
 
-  const itemId = item?.id ?? null;
-  const pan = useRef(new Animated.Value(0)).current;
+  // The strip is scrolled with one animated value, so a page never has to be
+  // re-mounted to move: pages are placed at their own index and only the strip
+  // scrolls. That is what makes the neighbour follow the finger.
+  const scroll = useRef(new Animated.Value(index * width)).current;
+  const zoomScale = useRef(new Animated.Value(1)).current;
+  const zoomX = useRef(new Animated.Value(0)).current;
+  const zoomY = useRef(new Animated.Value(0)).current;
+  const zoom = useMemo<Zoom>(
+    () => ({ scale: zoomScale, x: zoomX, y: zoomY }),
+    [zoomScale, zoomX, zoomY],
+  );
+
   const scaleRef = useRef(1);
   const offsetRef = useRef({ x: 0, y: 0 });
   const dragStartRef = useRef({ x: 0, y: 0 });
+  /** Where the strip actually sits, so grabbing it mid-animation never jumps. */
+  const scrollBaseRef = useRef(index * width);
   const pinchRef = useRef<{ distance: number; scale: number } | null>(null);
+  const movedRef = useRef(false);
+  const tapStartRef = useRef(0);
   const lastTapRef = useRef(0);
+  const tapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const applyScale = (next: number): void => {
-    const value = clamp(next, 1, MAX_SCALE);
-    scaleRef.current = value;
-    setScale(value);
-    if (value <= 1) {
-      offsetRef.current = { x: 0, y: 0 };
-      setOffset({ x: 0, y: 0 });
-    }
-  };
-
-  useEffect(() => {
-    if (!item) return;
-    let alive = true;
-    setFile(null);
-    setError(null);
-    setNote(null);
-    setProgress(0);
-    setLoading(true);
-    setScale(1);
+  const resetZoom = useCallback((): void => {
     scaleRef.current = 1;
-    setOffset({ x: 0, y: 0 });
     offsetRef.current = { x: 0, y: 0 };
-    pan.setValue(0);
-    void loadOriginalFile(item, (fraction) => {
-      if (alive) setProgress(fraction);
-    })
-      .then((result) => {
-        if (!alive) return;
-        setFile(result);
-        setLoading(false);
-      })
-      .catch((failure: unknown) => {
-        if (!alive) return;
-        setError(failure instanceof Error ? failure.message : 'Could not open this item.');
-        setLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [item, itemId, pan]);
+    zoomScale.setValue(1);
+    zoomX.setValue(0);
+    zoomY.setValue(0);
+  }, [zoomScale, zoomX, zoomY]);
 
-  // Warm the neighbours so the next swipe is instant.
   useEffect(() => {
-    for (const next of [items[index + 1], items[index - 1], items[index + 2]]) {
-      if (next) void loadOriginalFile(next).catch(() => undefined);
+    setNote(null);
+    setError(null);
+    resetZoom();
+    scrollBaseRef.current = index * width;
+    scroll.setValue(index * width);
+  }, [index, resetZoom, scroll, width]);
+
+  useEffect(
+    () => () => {
+      if (tapTimerRef.current) clearTimeout(tapTimerRef.current);
+    },
+    [],
+  );
+
+  const maxOffset = useCallback(
+    (scale: number): { x: number; y: number } => ({
+      x: (width * (scale - 1)) / 2,
+      y: (height * (scale - 1)) / 2,
+    }),
+    [height, width],
+  );
+
+  const toggleZoom = useCallback((): void => {
+    if (scaleRef.current > 1) {
+      resetZoom();
+      return;
     }
-  }, [index, items]);
+    const bounds = maxOffset(DOUBLE_TAP_SCALE);
+    offsetRef.current = { x: 0, y: 0 };
+    scaleRef.current = DOUBLE_TAP_SCALE;
+    zoomScale.setValue(DOUBLE_TAP_SCALE);
+    zoomX.setValue(clamp(0, -bounds.x, bounds.x));
+    zoomY.setValue(clamp(0, -bounds.y, bounds.y));
+  }, [maxOffset, resetZoom, zoomScale, zoomX, zoomY]);
+
+  const handleTap = useCallback((): void => {
+    const now = Date.now();
+    if (now - lastTapRef.current < 280) {
+      lastTapRef.current = 0;
+      if (tapTimerRef.current) {
+        clearTimeout(tapTimerRef.current);
+        tapTimerRef.current = null;
+      }
+      if (item?.kind === 'photo') toggleZoom();
+      return;
+    }
+    lastTapRef.current = now;
+    tapTimerRef.current = setTimeout(() => {
+      tapTimerRef.current = null;
+      setChromeVisible((current) => !current);
+    }, 230);
+  }, [item?.kind, toggleZoom]);
+
+  const settle = useCallback(
+    (dx: number, vx: number): void => {
+      const fling = Math.abs(vx) > 0.35;
+      const far = Math.abs(dx) > width * 0.22;
+      const towardsNext = dx < 0;
+      const target = towardsNext ? index + 1 : index - 1;
+      if ((far || fling) && target >= 0 && target < items.length) {
+        Animated.timing(scroll, {
+          toValue: target * width,
+          duration: 190,
+          useNativeDriver: true,
+        }).start(() => onIndexChange(target));
+        return;
+      }
+      Animated.spring(scroll, {
+        toValue: index * width,
+        useNativeDriver: true,
+        bounciness: 2,
+        speed: 18,
+      }).start();
+    },
+    [index, items.length, onIndexChange, scroll, width],
+  );
 
   const responder = useMemo(
     () =>
       PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
-        onMoveShouldSetPanResponder: (event, gesture) => {
-          if (event.nativeEvent.touches.length >= 2) return true;
-          if (scaleRef.current > 1) return Math.abs(gesture.dx) > 2 || Math.abs(gesture.dy) > 2;
-          return Math.abs(gesture.dx) > 8 && Math.abs(gesture.dx) > Math.abs(gesture.dy);
+        // Photos are claimed straight away so a tap, a double tap and a pinch
+        // all reach this responder instead of the image underneath it.
+        onStartShouldSetPanResponder: () => item?.kind === 'photo',
+        onMoveShouldSetPanResponder: (_event, gesture) => {
+          if (item?.kind === 'photo') return true;
+          return Math.abs(gesture.dx) > 10 && Math.abs(gesture.dx) > Math.abs(gesture.dy);
         },
         onPanResponderGrant: (event) => {
+          movedRef.current = false;
+          tapStartRef.current = Date.now();
           dragStartRef.current = { ...offsetRef.current };
+          scroll.stopAnimation((value) => {
+            scrollBaseRef.current = typeof value === 'number' ? value : index * width;
+          });
           const touches = event.nativeEvent.touches;
           if (touches.length >= 2) {
             const [a, b] = touches;
@@ -156,6 +328,8 @@ export function MediaViewer({
           }
         },
         onPanResponderMove: (event, gesture) => {
+          if (Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6) movedRef.current = true;
+
           const touches = event.nativeEvent.touches;
           if (touches.length >= 2) {
             const [a, b] = touches;
@@ -165,54 +339,73 @@ export function MediaViewer({
               pinchRef.current = { distance, scale: scaleRef.current };
               return;
             }
-            applyScale(pinchRef.current.scale * (distance / pinchRef.current.distance));
+            const next = clamp(
+              pinchRef.current.scale * (distance / pinchRef.current.distance),
+              1,
+              MAX_SCALE,
+            );
+            scaleRef.current = next;
+            zoomScale.setValue(next);
+            const bounds = maxOffset(next);
+            zoomX.setValue(clamp(offsetRef.current.x, -bounds.x, bounds.x));
+            zoomY.setValue(clamp(offsetRef.current.y, -bounds.y, bounds.y));
             return;
           }
+
           if (pinchRef.current) return;
+
           if (scaleRef.current > 1) {
+            const bounds = maxOffset(scaleRef.current);
             const next = {
-              x: dragStartRef.current.x + gesture.dx,
-              y: dragStartRef.current.y + gesture.dy,
+              x: clamp(dragStartRef.current.x + gesture.dx, -bounds.x, bounds.x),
+              y: clamp(dragStartRef.current.y + gesture.dy, -bounds.y, bounds.y),
             };
             offsetRef.current = next;
-            setOffset(next);
-          } else {
-            pan.setValue(gesture.dx);
+            zoomX.setValue(next.x);
+            zoomY.setValue(next.y);
+            return;
           }
+
+          // Drag the strip itself: the neighbouring photo moves in with the
+          // finger, exactly like a native gallery.
+          const min = Math.max(0, (index - 1) * width);
+          const max = Math.min((items.length - 1) * width, (index + 1) * width);
+          let next = scrollBaseRef.current - gesture.dx;
+          if (next < min) next = min - (min - next) * 0.35;
+          if (next > max) next = max + (next - max) * 0.35;
+          scroll.setValue(next);
         },
         onPanResponderRelease: (_event, gesture) => {
+          const wasPinch = pinchRef.current !== null;
           pinchRef.current = null;
+          if (wasPinch) return;
           if (scaleRef.current > 1) return;
-          if (
-            Math.abs(gesture.dx) > SWIPE_THRESHOLD &&
-            Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.2
-          ) {
-            const direction = gesture.dx < 0 ? 1 : -1;
-            const target = index + direction;
-            if (target >= 0 && target < items.length) {
-              Animated.timing(pan, {
-                toValue: direction > 0 ? -420 : 420,
-                duration: 120,
-                useNativeDriver: true,
-              }).start(() => onIndexChange(target));
-              return;
-            }
+          if (!movedRef.current && Date.now() - tapStartRef.current < 350) {
+            handleTap();
+            return;
           }
-          Animated.spring(pan, { toValue: 0, useNativeDriver: true, bounciness: 3 }).start();
+          settle(gesture.dx, gesture.vx);
         },
         onPanResponderTerminate: () => {
           pinchRef.current = null;
-          pan.setValue(0);
+          if (scaleRef.current <= 1) {
+            Animated.spring(scroll, {
+              toValue: index * width,
+              useNativeDriver: true,
+              bounciness: 0,
+            }).start();
+          }
         },
       }),
-    [index, items.length, onIndexChange, pan],
+    [handleTap, index, items.length, item?.kind, maxOffset, scroll, settle, width, zoomScale, zoomX, zoomY],
   );
 
   if (!item) return null;
 
   const save = async (): Promise<void> => {
-    if (!file) return;
+    setError(null);
     try {
+      const file = await loadOriginalFile(item);
       const uri = await saveFileToDocuments(file.uri, item.fileName);
       setNote(`Saved to ${uri}`);
     } catch (failure) {
@@ -242,158 +435,89 @@ export function MediaViewer({
     );
   };
 
-  const onPhotoTap = (): void => {
-    const now = Date.now();
-    if (now - lastTapRef.current < 280) {
-      lastTapRef.current = 0;
-      if (scaleRef.current > 1) applyScale(1);
-      else applyScale(2.2);
-      return;
-    }
-    lastTapRef.current = now;
-  };
-
-  const zoomed = scale > 1;
-  const hasPrev = index > 0;
-  const hasNext = index < items.length - 1;
+  const pages: number[] = [];
+  for (let offset = -1; offset <= 1; offset += 1) {
+    const pageIndex = index + offset;
+    if (pageIndex >= 0 && pageIndex < items.length) pages.push(pageIndex);
+  }
 
   return (
-    <Modal visible animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+    <Modal
+      visible
+      animationType="fade"
+      onRequestClose={onClose}
+      statusBarTranslucent
+      navigationBarTranslucent
+      presentationStyle="overFullScreen"
+    >
       <View style={styles.stage}>
-        <View style={styles.header}>
-          <View style={styles.headerText}>
-            <Text style={styles.name} numberOfLines={1}>
-              {item.fileName}
-            </Text>
-            <Text style={styles.sub} numberOfLines={1}>
-              {formatDate(item.takenAt)} · {item.channelTitle}
-            </Text>
-          </View>
-          <Pressable accessibilityLabel="Close viewer" onPress={onClose} style={styles.iconButton}>
-            <Feather name="x" size={21} color="#ffffff" />
-          </Pressable>
-        </View>
-
         <View style={styles.body} {...responder.panHandlers}>
-          {loading ? (
-            <View style={styles.center}>
-              <ActivityIndicator color="#ffffff" />
-              <Text style={styles.status}>
-                {item.source === 'vault' ? 'Downloading & decrypting…' : 'Downloading…'}{' '}
-                {Math.round(progress * 100)}%
-              </Text>
-            </View>
-          ) : null}
-
-          {error ? (
-            <View style={styles.center}>
-              <Feather name="image" size={26} color="rgba(255,255,255,0.6)" />
-              <Text style={styles.status}>{error}</Text>
-            </View>
-          ) : null}
-
-          {file && item.kind === 'photo' ? (
-            <Animated.View
-              style={[styles.photoWrap, { transform: [{ translateX: pan }] }]}
-            >
-              <Pressable onPress={onPhotoTap} style={styles.photoTap}>
-                <Image
-                  source={{ uri: file.uri }}
-                  style={[
-                    styles.photo,
-                    {
-                      transform: [
-                        { translateX: offset.x },
-                        { translateY: offset.y },
-                        { scale },
-                      ],
-                    },
-                  ]}
-                  resizeMode="contain"
+          <Animated.View
+            style={[StyleSheet.absoluteFill, { transform: [{ translateX: Animated.multiply(scroll, -1) }] }]}
+          >
+            {pages.map((pageIndex) => {
+              const pageItem = items[pageIndex];
+              if (!pageItem) return null;
+              return (
+                <ViewerPage
+                  key={pageItem.id}
+                  item={pageItem}
+                  left={pageIndex * width}
+                  width={width}
+                  height={height}
+                  current={pageIndex === index}
+                  zoom={zoom}
                 />
-              </Pressable>
-            </Animated.View>
-          ) : null}
-
-          {file && item.kind === 'video' ? <VideoStage uri={file.uri} /> : null}
-
-          {file && item.kind === 'file' ? (
-            <View style={styles.fileCard}>
-              <Feather name="file" size={30} color="#ffffff" />
-              <Text style={styles.fileName}>{item.fileName}</Text>
-              <Text style={styles.status}>
-                {item.mimeType || 'application/octet-stream'} · {formatBytes(item.size)}
-              </Text>
-            </View>
-          ) : null}
-
-          {hasPrev && !zoomed ? (
-            <Pressable
-              accessibilityLabel="Previous"
-              onPress={() => onIndexChange(index - 1)}
-              style={[styles.arrow, styles.arrowLeft]}
-            >
-              <Feather name="chevron-left" size={22} color="#ffffff" />
-            </Pressable>
-          ) : null}
-          {hasNext && !zoomed ? (
-            <Pressable
-              accessibilityLabel="Next"
-              onPress={() => onIndexChange(index + 1)}
-              style={[styles.arrow, styles.arrowRight]}
-            >
-              <Feather name="chevron-right" size={22} color="#ffffff" />
-            </Pressable>
-          ) : null}
+              );
+            })}
+          </Animated.View>
         </View>
 
-        <View style={styles.footer}>
-          <Text style={styles.status}>
-            {item.width > 0 ? `${item.width} × ${item.height} · ` : ''}
-            {formatBytes(item.size)} ·{' '}
-            {item.source === 'vault' ? 'Encrypted in Telegram' : 'Direct from channel'}
-          </Text>
-          {item.caption ? (
-            <Text style={styles.caption} numberOfLines={3}>
-              {item.caption}
-            </Text>
-          ) : null}
-          {note ? <Text style={styles.note}>{note}</Text> : null}
-          <View style={styles.actions}>
-            {item.kind === 'photo' ? (
-              <View style={styles.zoomGroup}>
-                <Pressable
-                  accessibilityLabel="Zoom out"
-                  onPress={() => applyScale(scale - 0.5)}
-                  style={styles.zoomButton}
-                >
-                  <Feather name="zoom-out" size={15} color="#ffffff" />
-                </Pressable>
-                <Pressable
-                  accessibilityLabel="Zoom in"
-                  onPress={() => applyScale(scale + 0.5)}
-                  style={styles.zoomButton}
-                >
-                  <Feather name="zoom-in" size={15} color="#ffffff" />
-                </Pressable>
-                <Pressable accessibilityLabel="Reset zoom" onPress={() => applyScale(1)} style={styles.zoomButton}>
-                  <Feather name="maximize-2" size={14} color="#ffffff" />
-                </Pressable>
+        {chromeVisible ? (
+          <>
+            <View style={styles.header} pointerEvents="box-none">
+              <View style={styles.headerText} pointerEvents="none">
+                <Text style={styles.name} numberOfLines={1}>
+                  {item.fileName}
+                </Text>
+                <Text style={styles.sub} numberOfLines={1}>
+                  {formatDate(item.takenAt)} · {item.channelTitle}
+                </Text>
               </View>
-            ) : null}
-            <Pressable onPress={() => void save()} disabled={!file} style={styles.action}>
-              <Feather name="download" size={16} color="#ffffff" />
-              <Text style={styles.actionLabel}>Save</Text>
-            </Pressable>
-            <Pressable onPress={confirmDelete} disabled={deleting} style={styles.action}>
-              <Feather name="trash-2" size={16} color="#ffffff" />
-              <Text style={styles.actionLabel}>{deleting ? 'Deleting…' : 'Delete'}</Text>
-            </Pressable>
-            <Text style={styles.counter}>
-              {index + 1} / {items.length}
-            </Text>
-          </View>
-        </View>
+              <Pressable accessibilityLabel="Close viewer" onPress={onClose} style={styles.iconButton}>
+                <Feather name="x" size={21} color="#ffffff" />
+              </Pressable>
+            </View>
+
+            <View style={styles.footer} pointerEvents="box-none">
+              <Text style={styles.status}>
+                {item.width > 0 ? `${item.width} × ${item.height} · ` : ''}
+                {formatBytes(item.size)} ·{' '}
+                {item.source === 'vault' ? 'Encrypted in Telegram' : 'Direct from channel'}
+              </Text>
+              {item.caption ? (
+                <Text style={styles.caption} numberOfLines={3}>
+                  {item.caption}
+                </Text>
+              ) : null}
+              {note ? <Text style={styles.note}>{note}</Text> : null}
+              {error ? <Text style={styles.error}>{error}</Text> : null}
+              <View style={styles.actions}>
+                <Pressable onPress={() => void save()} style={styles.action}>
+                  <Feather name="download" size={16} color="#ffffff" />
+                  <Text style={styles.actionLabel}>Save</Text>
+                </Pressable>
+                <Pressable onPress={confirmDelete} disabled={deleting} style={styles.action}>
+                  <Feather name="trash-2" size={16} color="#ffffff" />
+                  <Text style={styles.actionLabel}>{deleting ? 'Deleting…' : 'Delete'}</Text>
+                </Pressable>
+                <Text style={styles.counter}>
+                  {index + 1} / {items.length}
+                </Text>
+              </View>
+            </View>
+          </>
+        ) : null}
       </View>
     </Modal>
   );
@@ -406,13 +530,23 @@ const videoStyles = StyleSheet.create({
 const createStyles = (colors: Palette) =>
   StyleSheet.create({
     stage: { flex: 1, backgroundColor: '#0b0c0f' },
+    body: { flex: 1, overflow: 'hidden' },
+    page: { position: 'absolute', top: 0, alignItems: 'center', justifyContent: 'center' },
+    image: { position: 'absolute', top: 0, left: 0 },
+    center: { alignItems: 'center', gap: space(3), paddingHorizontal: space(6) },
+    status: { color: 'rgba(255,255,255,0.7)', fontSize: 12, textAlign: 'center' },
     header: {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      right: 0,
       flexDirection: 'row',
       alignItems: 'center',
       gap: space(3),
-      paddingTop: space(14),
+      paddingTop: space(12),
       paddingHorizontal: space(4),
-      paddingBottom: space(3),
+      paddingBottom: space(4),
+      backgroundColor: 'rgba(11,12,15,0.72)',
     },
     headerText: { flex: 1 },
     name: { color: '#ffffff', fontSize: 14, fontWeight: '600' },
@@ -423,20 +557,43 @@ const createStyles = (colors: Palette) =>
       alignItems: 'center',
       justifyContent: 'center',
       borderRadius: radius.pill,
+      backgroundColor: 'rgba(255,255,255,0.12)',
     },
-    body: {
-      flex: 1,
+    footer: {
+      position: 'absolute',
+      left: 0,
+      right: 0,
+      bottom: 0,
+      paddingHorizontal: space(4),
+      paddingTop: space(4),
+      paddingBottom: space(8),
+      gap: space(2),
+      backgroundColor: 'rgba(11,12,15,0.72)',
+    },
+    caption: { color: 'rgba(255,255,255,0.8)', fontSize: 12, lineHeight: 17 },
+    note: { color: colors.success, fontSize: 11 },
+    error: { color: colors.danger, fontSize: 11 },
+    actions: { flexDirection: 'row', alignItems: 'center', gap: space(2), flexWrap: 'wrap' },
+    action: {
+      flexDirection: 'row',
       alignItems: 'center',
-      justifyContent: 'center',
-      paddingHorizontal: space(2),
+      gap: space(2),
+      paddingVertical: space(2),
+      paddingHorizontal: space(3),
+      borderRadius: radius.pill,
+      backgroundColor: 'rgba(255,255,255,0.12)',
+    },
+    actionLabel: { color: '#ffffff', fontSize: 12, fontWeight: '600' },
+    counter: {
+      marginLeft: 'auto',
+      color: 'rgba(255,255,255,0.7)',
+      fontSize: 12,
+      backgroundColor: 'rgba(255,255,255,0.12)',
+      paddingHorizontal: space(3),
+      paddingVertical: space(1.5),
+      borderRadius: radius.pill,
       overflow: 'hidden',
     },
-    center: { alignItems: 'center', gap: space(3) },
-    status: { color: 'rgba(255,255,255,0.7)', fontSize: 12, textAlign: 'center' },
-    photoWrap: { width: '100%', height: '100%' },
-    photoTap: { flex: 1 },
-    photo: { width: '100%', height: '100%' },
-    caption: { color: 'rgba(255,255,255,0.8)', fontSize: 12, lineHeight: 17 },
     fileCard: {
       alignItems: 'center',
       gap: space(3),
@@ -446,54 +603,4 @@ const createStyles = (colors: Palette) =>
       maxWidth: '90%',
     },
     fileName: { color: '#ffffff', fontSize: 14, fontWeight: '500', textAlign: 'center' },
-    arrow: {
-      position: 'absolute',
-      top: '50%',
-      width: 40,
-      height: 40,
-      marginTop: -20,
-      borderRadius: radius.pill,
-      alignItems: 'center',
-      justifyContent: 'center',
-      backgroundColor: 'rgba(0,0,0,0.45)',
-    },
-    arrowLeft: { left: space(2) },
-    arrowRight: { right: space(2) },
-    footer: {
-      paddingHorizontal: space(4),
-      paddingTop: space(3),
-      paddingBottom: space(8),
-      gap: space(2),
-    },
-    note: { color: colors.success, fontSize: 11 },
-    actions: { flexDirection: 'row', alignItems: 'center', gap: space(2), flexWrap: 'wrap' },
-    zoomGroup: { flexDirection: 'row', alignItems: 'center', gap: space(1.5) },
-    zoomButton: {
-      width: 34,
-      height: 34,
-      borderRadius: radius.pill,
-      alignItems: 'center',
-      justifyContent: 'center',
-      backgroundColor: 'rgba(255,255,255,0.1)',
-    },
-    action: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: space(2),
-      paddingVertical: space(2),
-      paddingHorizontal: space(3),
-      borderRadius: radius.pill,
-      backgroundColor: 'rgba(255,255,255,0.1)',
-    },
-    actionLabel: { color: '#ffffff', fontSize: 12, fontWeight: '600' },
-    counter: {
-      marginLeft: 'auto',
-      color: 'rgba(255,255,255,0.7)',
-      fontSize: 12,
-      backgroundColor: 'rgba(255,255,255,0.1)',
-      paddingHorizontal: space(3),
-      paddingVertical: space(1.5),
-      borderRadius: radius.pill,
-      overflow: 'hidden',
-    },
   });
