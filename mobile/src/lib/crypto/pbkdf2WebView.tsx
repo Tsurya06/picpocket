@@ -12,7 +12,7 @@
  * unlocking always works. The derived bytes are the same either way.
  */
 import { useEffect, useRef } from 'react';
-import { StyleSheet, type StyleProp, type ViewStyle } from 'react-native';
+import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 import { WebView as NativeWebView } from 'react-native-webview';
 import { fromBase64, toBase64, utf8ToBytes } from '../encoding';
 
@@ -138,14 +138,24 @@ export async function deriveKeyWithWebCrypto(
 
 /**
  * Kept off the visible screen: an Android WebView paints its own opaque white
- * surface and ignores `opacity`, so a "hidden" 1x1 view used to show up as a
- * white sheet over the lower half of the auth screen (and hid the button).
+ * surface and ignores `opacity`.
+ *
+ * The host is the important part. The WebView's own `position: absolute` and
+ * 1x1 size were ignored on Android, so it behaved like a flex sibling of the
+ * app and split the screen with it: the app got the top half and a white
+ * WebView the bottom half, on every screen. A fixed 1x1 parent gives the
+ * WebView nothing to grow into, whatever it does with its own style.
  */
 const styles = StyleSheet.create({
-  hidden: {
+  host: {
     position: 'absolute',
-    left: -120,
-    bottom: 0,
+    left: 0,
+    top: 0,
+    width: 1,
+    height: 1,
+    overflow: 'hidden',
+  },
+  hidden: {
     width: 1,
     height: 1,
     opacity: 0,
@@ -195,21 +205,23 @@ export function Pbkdf2WebViewBridge(): React.JSX.Element {
   };
 
   return (
-    <WebView
-      ref={webViewRef}
-      style={styles.hidden}
-      pointerEvents="none"
-      originWhitelist={['*']}
-      javaScriptEnabled
-      setSupportMultipleWindows={false}
-      androidLayerType="none"
-      source={{ html: PAGE, baseUrl: 'https://picpocket.vault/' }}
-      onMessage={handleMessage}
-      onLoadEnd={() => {
-        bridge.send = (script: string) => {
-          webViewRef.current?.injectJavaScript(script);
-        };
-      }}
-    />
+    <View style={styles.host} pointerEvents="none">
+      <WebView
+        ref={webViewRef}
+        style={styles.hidden}
+        pointerEvents="none"
+        originWhitelist={['*']}
+        javaScriptEnabled
+        setSupportMultipleWindows={false}
+        androidLayerType="none"
+        source={{ html: PAGE, baseUrl: 'https://picpocket.vault/' }}
+        onMessage={handleMessage}
+        onLoadEnd={() => {
+          bridge.send = (script: string) => {
+            webViewRef.current?.injectJavaScript(script);
+          };
+        }}
+      />
+    </View>
   );
 }
