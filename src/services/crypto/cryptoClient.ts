@@ -1,6 +1,9 @@
 import type { RequestMap, WorkerRequest, WorkerRequestType, WorkerResponse } from '../../types/worker';
 import type { PassphraseWrap, VaultRecovery } from '../../types/media';
 
+/** Generous: PBKDF2 with 600k iterations still finishes well inside this. */
+const WORKER_TIMEOUT_MS = 60_000;
+
 type Pending = {
   resolve: (value: RequestMap[WorkerRequestType]['response']) => void;
   reject: (reason: Error) => void;
@@ -48,9 +51,21 @@ class CryptoWorkerClient {
     this.nextId += 1;
     const message = { id, type, payload } as WorkerRequest;
     return new Promise<RequestMap[K]['response']>((resolve, reject) => {
+      // A worker that crashed (or was recycled by the browser) never answers,
+      // which used to leave the viewer on "Downloading & decrypting…" forever.
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        reject(new Error('The crypto worker stopped responding. Reload the page and try again.'));
+      }, WORKER_TIMEOUT_MS);
       this.pending.set(id, {
-        resolve: (value) => resolve(value as RequestMap[K]['response']),
-        reject,
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value as RequestMap[K]['response']);
+        },
+        reject: (reason) => {
+          clearTimeout(timer);
+          reject(reason);
+        },
       });
       this.worker.postMessage(message);
     });

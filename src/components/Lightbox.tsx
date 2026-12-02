@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import type { MediaItem } from '../types/media';
 import { formatBytes, formatDuration, formatFullDate, formatSpeed } from '../lib/format';
-import { prefetchFullMedia, useFullMedia } from '../hooks/useFullMedia';
+import { forgetFullMedia, prefetchFullMedia, useFullMedia } from '../hooks/useFullMedia';
 import { useThumbnail } from '../hooks/useThumbnail';
 import { Spinner } from './ui/Spinner';
 
@@ -47,7 +47,8 @@ interface DragState {
 
 export function Lightbox({ items, index, onIndexChange, onClose, onDelete }: LightboxProps) {
   const item = items[index] ?? null;
-  const media = useFullMedia(item, item !== null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const media = useFullMedia(item, item !== null, reloadKey);
   const placeholder = useThumbnail(item, item !== null && media.loading);
 
   // Keep the previous frame on screen while the next original downloads, so
@@ -384,6 +385,16 @@ export function Lightbox({ items, index, onIndexChange, onClose, onDelete }: Lig
           <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl bg-white/5 p-6 text-center">
             <ImageOff size={26} className="text-white/60" />
             <p className="text-sm text-white/80">{media.error}</p>
+            <button
+              type="button"
+              onClick={() => {
+                if (item) forgetFullMedia(item.id);
+                setReloadKey((current) => current + 1);
+              }}
+              className="rounded-full bg-white px-4 py-2 text-sm font-medium text-[#0b0c0f] hover:bg-white/90"
+            >
+              Try again
+            </button>
           </div>
         ) : null}
 

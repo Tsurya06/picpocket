@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react';
+import { View, useWindowDimensions } from 'react-native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -30,13 +32,29 @@ function Gate(): React.JSX.Element {
   );
 }
 
+/**
+ * The app shell always covers the whole window. On a device where the root
+ * view ends up as tall as its content (seen on Android), the navigator only
+ * paints the top part of the screen and the tab bar lands mid-screen, so the
+ * shell is pinned to the window height.
+ */
+function Shell({ children }: { children: ReactNode }): React.JSX.Element {
+  const { height } = useWindowDimensions();
+  const { palette } = useTheme();
+  return (
+    <View style={{ flex: 1, minHeight: height, backgroundColor: palette.bg }}>{children}</View>
+  );
+}
+
 export default function RootLayout(): React.JSX.Element {
   return (
     <SafeAreaProvider>
       <ThemeProvider>
-        <VaultProvider>
-          <Gate />
-        </VaultProvider>
+        <Shell>
+          <VaultProvider>
+            <Gate />
+          </VaultProvider>
+        </Shell>
       </ThemeProvider>
     </SafeAreaProvider>
   );

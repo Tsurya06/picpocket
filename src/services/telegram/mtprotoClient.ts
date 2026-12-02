@@ -113,6 +113,8 @@ const MEDIA_PAGE_SIZE = 60;
 const MANIFEST_SCAN_LIMIT = 200;
 const HEADER_SCAN_LIMIT = 100;
 const RANGE_ALIGNMENT = 4096;
+/** Abort a download that receives no bytes for this long (dead socket). */
+const DOWNLOAD_STALL_TIMEOUT_MS = 25_000;
 const RANGE_CHUNK_BYTES = 1024 * 1024;
 const MESSAGE_CACHE_TTL_MS = 30 * 60 * 1000;
 const MESSAGE_CACHE_MAX = 2000;
@@ -902,7 +904,10 @@ export class TelegramVaultService {
       const bytes = await antiBan.run(
         () =>
           client.downloadAsBuffer(media, {
-            ...(media.fileSize !== undefined ? { fileSize: media.fileSize } : {}),
+            ...(media.fileSize ? { fileSize: media.fileSize } : {}),
+            // A dropped MTProto socket otherwise leaves getFile retrying
+            // forever, and the viewer spins on "Downloading" with no error.
+            stallTimeout: DOWNLOAD_STALL_TIMEOUT_MS,
             progressCallback: (downloaded, total) =>
               options?.onProgress?.(clampFraction(downloaded, total), downloaded),
             ...(options?.signal ? { abortSignal: options.signal } : {}),
@@ -1020,9 +1025,10 @@ export class TelegramVaultService {
       }
 
       if (thumbMessageId !== undefined) {
-        const bytes = await antiBan.run(() => client.downloadAsBuffer(media), {
-          kind: 'read',
-        });
+        const bytes = await antiBan.run(
+          () => client.downloadAsBuffer(media, { stallTimeout: DOWNLOAD_STALL_TIMEOUT_MS }),
+          { kind: 'read' },
+        );
         return { bytes: toArrayBuffer(bytes), encrypted: true };
       }
 

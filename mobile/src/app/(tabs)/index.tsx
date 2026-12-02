@@ -446,6 +446,7 @@ export default function PhotosScreen(): JSX.Element {
       <FlatList
         data={rows}
         keyExtractor={(row) => row.key}
+        style={styles.listFill}
         contentContainerStyle={styles.list}
         extraData={selectedIds}
         onLayout={(event) => setListWidth(event.nativeEvent.layout.width)}
@@ -724,6 +725,7 @@ export default function PhotosScreen(): JSX.Element {
 const createStyles = (colors: Palette) =>
   StyleSheet.create({
     screen: { padding: 0 },
+    listFill: { flex: 1 },
     list: { paddingHorizontal: space(4), paddingBottom: space(24) },
     header: { gap: space(3), paddingTop: space(4), paddingBottom: space(2) },
     titleRow: { flexDirection: 'row', alignItems: 'center', gap: space(3), paddingTop: space(1) },

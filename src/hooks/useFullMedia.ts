@@ -50,6 +50,16 @@ function touch(id: string, value: CachedMedia): void {
   }
 }
 
+/** Forgets one cached original so the viewer can download it again. */
+export function forgetFullMedia(id: string): void {
+  const cached = cache.get(id);
+  if (cached) {
+    URL.revokeObjectURL(cached.url);
+    cache.delete(id);
+  }
+  inflight.delete(id);
+}
+
 /** Drops every cached original — call this when the vault locks or resets. */
 export function clearFullMediaCache(): void {
   for (const entry of cache.values()) URL.revokeObjectURL(entry.url);
@@ -139,7 +149,7 @@ export function prefetchFullMedia(item: MediaItem | null | undefined): void {
  * Streams the original from Telegram and decrypts it in the worker on demand.
  * Results are memoised per item so reopening or swiping back is immediate.
  */
-export function useFullMedia(item: MediaItem | null, enabled = true): FullMediaState {
+export function useFullMedia(item: MediaItem | null, enabled = true, reloadKey = 0): FullMediaState {
   const [state, setState] = useState<FullMediaState>(idle);
 
   useEffect(() => {
@@ -194,7 +204,7 @@ export function useFullMedia(item: MediaItem | null, enabled = true): FullMediaS
     return () => {
       cancelled = true;
     };
-  }, [enabled, item]);
+  }, [enabled, item, reloadKey]);
 
   return state;
 }
