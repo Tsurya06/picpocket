@@ -6,8 +6,7 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
-    "newArchEnabled": true,
+    "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.picpocket.app"
@@ -15,12 +14,13 @@
     "android": {
       "package": "com.picpocket.app",
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundColor": "#FFFFFF",
+        "foregroundImage": "./assets/android-icon-foreground.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -35,7 +35,21 @@
           "photosPermission": "PicPocket needs access to your photos so it can encrypt and upload the ones you pick."
         }
       ],
-      "expo-background-task"
-    ]
+      "expo-background-task",
+      "expo-secure-store",
+      "expo-font",
+      "./plugins/withWorkManagerProguard"
+    ],
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "51af3d87-d33a-4d0a-b4be-50bbd0f825a2"
+      }
+    },
+    "owner": "frequency0"
   }
 }

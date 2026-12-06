@@ -13,6 +13,12 @@ const MAX_CONCURRENT = 6;
 
 /** One download per preview, even when two tiles ask for the same item. */
 const inFlightThumbs = new Map<string, Promise<string | null>>();
+/**
+ * Preview files already on disk. `File.exists` is a synchronous native call,
+ * so remembering the answer keeps every mount and scroll prefetch off the
+ * file-system bridge entirely.
+ */
+const readyThumbs = new Map<string, string>();
 
 let active = 0;
 const waiting: (() => void)[] = [];
@@ -72,6 +78,14 @@ export const thumbnailCacheId = (item: MediaItem): string =>
     ? `p${item.packedThumb.bundleMessageId}-${item.packedThumb.byteOffset}`
     : `${item.messageId}`;
 
+/**
+ * Lets a file that was just uploaded stand in as its own thumbnail. The tile is
+ * correct the moment the upload finishes, with no download from the channel.
+ */
+export function rememberLocalThumbnail(item: MediaItem, uri: string): void {
+  readyThumbs.set(`${thumbnailCacheId(item)}${thumbExtension(item)}`, uri);
+}
+
 const thumbExtension = (item: MediaItem): string =>
   item.thumbMessageId === undefined && item.source === 'direct'
     ? '.jpg'
@@ -81,38 +95,47 @@ const thumbExtension = (item: MediaItem): string =>
 export async function loadThumbnailUri(item: MediaItem): Promise<string | null> {
   if (!item.hasThumb) return null;
   const name = `${thumbnailCacheId(item)}${thumbExtension(item)}`;
+  const ready = readyThumbs.get(name);
+  if (ready) return ready;
   const cached = new File(cachedDir(Paths.cache, THUMB_DIR), name);
-  if (cached.exists) return cached.uri;
+  if (cached.exists) {
+    readyThumbs.set(name, cached.uri);
+    return cached.uri;
+  }
 
   const running = inFlightThumbs.get(name);
   if (running) return running;
 
   const task = withSlot(async () => {
     const rechecked = new File(cachedDir(Paths.cache, THUMB_DIR), name);
-    if (rechecked.exists) return rechecked.uri;
+    if (!rechecked.exists) {
+      let plain: Uint8Array;
+      if (item.packedThumb) {
+        const slice = item.packedThumb;
+        const sealed = await telegramService.downloadRange(
+          item.channelId,
+          slice.bundleMessageId,
+          slice.byteOffset,
+          slice.byteLength,
+        );
+        plain = vault.decryptPacked(sealed, item.channelId);
+      } else {
+        const download = await telegramService.downloadThumb(
+          item.channelId,
+          item.messageId,
+          item.thumbMessageId,
+        );
+        plain = download.encrypted
+          ? vault.decryptBytes(download.bytes, item.channelId)
+          : download.bytes;
+      }
 
-    let plain: Uint8Array;
-    if (item.packedThumb) {
-      const slice = item.packedThumb;
-      const sealed = await telegramService.downloadRange(
-        item.channelId,
-        slice.bundleMessageId,
-        slice.byteOffset,
-        slice.byteLength,
-      );
-      plain = vault.decryptPacked(sealed, item.channelId);
-    } else {
-      const download = await telegramService.downloadThumb(
-        item.channelId,
-        item.messageId,
-        item.thumbMessageId,
-      );
-      plain = download.encrypted
-        ? vault.decryptBytes(download.bytes, item.channelId)
-        : download.bytes;
+      const uri = await writeFile(cachedDir(Paths.cache, THUMB_DIR), name, plain);
+      readyThumbs.set(name, uri);
+      return uri;
     }
-
-    return writeFile(cachedDir(Paths.cache, THUMB_DIR), name, plain);
+    readyThumbs.set(name, rechecked.uri);
+    return rechecked.uri;
   }).finally(() => {
     inFlightThumbs.delete(name);
   });
@@ -150,6 +173,7 @@ const openOriginal = (item: MediaItem, sealed: Uint8Array): Uint8Array => {
 export async function loadOriginalFile(
   item: MediaItem,
   onProgress?: (fraction: number) => void,
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<OriginalFile> {
   const name = `${safeName(item.id)}${extensionFor(item.mimeType)}`;
   const cached = new File(cachedDir(Paths.cache, ORIGIN_DIR), name);
@@ -172,6 +196,11 @@ export async function loadOriginalFile(
     );
   }
 
+  // Opening a file is one synchronous AES pass. If the viewer was closed while
+  // the download was in flight, skip it: there is nobody to show the result to
+  // and it would freeze the frame for no reason.
+  if (options.signal?.aborted) throw new DOMException('Cancelled.', 'AbortError');
+
   let plain: Uint8Array;
   try {
     plain = openOriginal(item, sealed);
@@ -186,6 +215,7 @@ export async function loadOriginalFile(
     }
     throw new Error('This item could not be decrypted on this phone.');
   }
+  if (options.signal?.aborted) throw new DOMException('Cancelled.', 'AbortError');
   const uri = await writeFile(cachedDir(Paths.cache, ORIGIN_DIR), name, plain);
   return { uri, mimeType: item.mimeType };
 }
@@ -214,6 +244,7 @@ export async function clearMediaCache(): Promise<void> {
   }
   folderCache.clear();
   inFlightThumbs.clear();
+  readyThumbs.clear();
 }
 
 /** Copies a decrypted original into the app's documents so it survives cache clears. */

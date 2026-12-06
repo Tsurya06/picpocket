@@ -26,10 +26,18 @@ export interface FolderScan {
   readonly entries: number;
   /** Entries that looked like folders but could not be listed. */
   readonly unreadable: number;
+  /** What the folder listing answered, so a 0-file run can explain itself. */
+  readonly diagnostics?: readonly string[];
+}
+
+export interface FolderRef {
+  readonly uri: string;
+  readonly name: string;
 }
 
 export interface FolderSyncSettings {
-  readonly folder: { readonly uri: string; readonly name: string } | null;
+  /** Every folder the user asked to back up. */
+  readonly folders: readonly FolderRef[];
   readonly autoSync: boolean;
   readonly schedule: FolderSchedule;
   readonly weekday: number;
@@ -51,9 +59,21 @@ export interface FolderSyncProgress {
   readonly fraction: number;
 }
 
+export interface FolderUploaded {
+  readonly messageId: number;
+  readonly name: string;
+  readonly mime: string;
+  readonly kind: FolderFileKind;
+  readonly size: number;
+  readonly modifiedAt: number;
+  readonly uri: string;
+}
+
 export interface FolderSyncResult {
   readonly uploaded: number;
   readonly skipped: number;
+  /** Files whose upload was deleted from the vault earlier. */
+  readonly removed: number;
   readonly failed: number;
   readonly tooLarge: number;
   readonly bytes: number;
@@ -63,4 +83,6 @@ export interface FolderSyncResult {
   readonly directories: number;
   readonly entries: number;
   readonly unreadable: number;
+  /** What just went up, so the grid can show it without refetching. */
+  readonly uploadedItems: readonly FolderUploaded[];
 }

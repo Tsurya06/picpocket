@@ -66,6 +66,12 @@ const hasMagic = (bytes: Uint8Array): boolean =>
 class Vault {
   private vaultKey: Uint8Array | null = null;
   private vaultPassphrase: string | null = null;
+  /**
+   * The passphrase the person actually typed. A reset vault keeps deriving its
+   * keys from the original passphrase (`vaultPassphrase`), but quick unlock has
+   * to replay the new one, because only that opens the stored wrapper.
+   */
+  private entryPassphrase: string | null = null;
   private readonly channelKeys = new Map<string, Uint8Array>();
 
   get isUnlocked(): boolean {
@@ -75,6 +81,43 @@ class Vault {
   /** The passphrase behind the current key, used to derive other channels' keys. */
   get currentPassphrase(): string | null {
     return this.vaultPassphrase;
+  }
+
+  /** What to keep behind the fingerprint prompt so a later unlock still works. */
+  get currentEntryPassphrase(): string | null {
+    return this.entryPassphrase;
+  }
+
+  /**
+   * The material quick unlock saves: the derived key itself, so reopening skips
+   * PBKDF2 entirely, plus the passphrase channel keys derive from.
+   */
+  quickUnlockRecord(): { keyB64: string; passphrase: string; entry: string } | null {
+    if (!this.vaultKey || !this.vaultPassphrase || !this.entryPassphrase) return null;
+    return {
+      keyB64: toBase64Url(this.vaultKey),
+      passphrase: this.vaultPassphrase,
+      entry: this.entryPassphrase,
+    };
+  }
+
+  /** Reopens from that record, rejecting a key that no longer matches the vault. */
+  restoreQuickUnlock(
+    record: { readonly keyB64: string; readonly passphrase: string; readonly entry: string | null },
+    verifierB64: string,
+  ): boolean {
+    try {
+      const key = fromBase64Url(record.keyB64);
+      if (key.byteLength !== 32 || !verifierB64.startsWith(VERIFIER_PREFIX)) return false;
+      const plain = openGcm(key, fromBase64Url(verifierB64.slice(VERIFIER_PREFIX.length)));
+      if (new TextDecoder().decode(plain) !== VERIFIER_PLAINTEXT) return false;
+      this.vaultKey = key;
+      this.vaultPassphrase = record.passphrase;
+      this.entryPassphrase = record.entry;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private requireKey(): Uint8Array {
@@ -128,11 +171,13 @@ class Vault {
       }
       this.vaultKey = key;
       this.vaultPassphrase = effective;
+      this.entryPassphrase = passphrase;
       return { saltB64: toBase64Url(salt), verifierB64: verifier };
     }
 
     this.vaultKey = key;
     this.vaultPassphrase = effective;
+    this.entryPassphrase = passphrase;
     return { saltB64: toBase64Url(salt), verifierB64: this.sealVerifier(key) };
   }
 
@@ -154,6 +199,8 @@ class Vault {
     const { key, passphrase } = await recoverVaultKey(words, recovery, verifierB64);
     this.vaultKey = key;
     this.vaultPassphrase = passphrase;
+    // The words are a one-off recovery, not something to replay silently.
+    this.entryPassphrase = null;
     return { saltB64, verifierB64 };
   }
 
@@ -163,7 +210,10 @@ class Vault {
     onProgress?: (fraction: number) => void,
   ): Promise<PassphraseWrap> {
     if (!this.vaultPassphrase) throw new Error('Unlock the vault first.');
-    return wrapPassphrase(this.vaultPassphrase, newPassphrase, onProgress);
+    const wrapped = await wrapPassphrase(this.vaultPassphrase, newPassphrase, onProgress);
+    // From here on the new passphrase is the one that opens the vault.
+    this.entryPassphrase = newPassphrase;
+    return wrapped;
   }
 
   sealVerifier(key: Uint8Array = this.requireKey()): string {
@@ -266,6 +316,7 @@ class Vault {
   lock(): void {
     this.vaultKey = null;
     this.vaultPassphrase = null;
+    this.entryPassphrase = null;
     this.channelKeys.clear();
   }
 }

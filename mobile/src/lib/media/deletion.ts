@@ -4,6 +4,8 @@
  * Same behaviour, same runner and same rollback as the web app.
  */
 import { vault } from '../crypto/vault';
+import { markFolderFilesDeletedByMessageIds } from '../db';
+import { forgetLocalLibrary } from '../folders/useLocalLibrary';
 import { bytesToUtf8, utf8ToBytes } from '../encoding';
 import { bundleIndexCaption } from '../telegram/captions';
 import { telegramService } from '../telegram/service';
@@ -87,6 +89,24 @@ export async function deleteMediaItems(
   if (outcome.status === 'cancelled') {
     return { removeIds: [], updatedItems: [], cancelled: true };
   }
+
+  // These messages no longer exist, so the folder index must stop claiming
+  // they do. The row is kept as a tombstone: deleting a photo must not make
+  // the next automatic sync upload it again.
+  const deletedByChannel = new Map<string, number[]>();
+  for (const item of items) {
+    const ids = [item.messageId, item.thumbMessageId].filter(
+      (id): id is number => typeof id === 'number',
+    );
+    if (ids.length === 0) continue;
+    const list = deletedByChannel.get(item.channelId) ?? [];
+    list.push(...ids);
+    deletedByChannel.set(item.channelId, list);
+  }
+  for (const [channelId, ids] of deletedByChannel) {
+    await markFolderFilesDeletedByMessageIds(channelId, ids).catch(() => undefined);
+  }
+  forgetLocalLibrary();
 
   const updatedItems: MediaItem[] = [];
   for (const update of outcome.updated) {

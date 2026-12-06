@@ -2,7 +2,7 @@
  * Forgot passphrase: the 24 words recover the vault key, then a new passphrase
  * is sealed around it. Mirrors the web ResetPassphraseModal.
  */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -45,14 +45,17 @@ export function ResetPassphraseModal({
   const [passphrase, setPassphrase] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
+  const [prevVisible, setPrevVisible] = useState(visible);
 
-  useEffect(() => {
-    if (!visible) return;
-    setWords('');
-    setPassphrase('');
-    setConfirmation('');
-    setLocalError(null);
-  }, [visible]);
+  if (prevVisible !== visible) {
+    setPrevVisible(visible);
+    if (visible) {
+      setWords('');
+      setPassphrase('');
+      setConfirmation('');
+      setLocalError(null);
+    }
+  }
 
   const submit = async (): Promise<void> => {
     setLocalError(null);
@@ -79,7 +82,7 @@ export function ResetPassphraseModal({
           <View style={styles.headText}>
             <Text style={styles.title}>Forgot passphrase</Text>
             <Text style={styles.subtitle}>
-              Recover with your 24-word vault key, then choose a new passphrase
+              Use your 24 recovery words, then choose a new passphrase
             </Text>
           </View>
           <Pressable accessibilityLabel="Close" onPress={onClose} style={styles.close}>
@@ -93,13 +96,13 @@ export function ResetPassphraseModal({
               <View style={styles.warning}>
                 <Feather name="shield-off" size={18} color={palette.danger} style={styles.warningIcon} />
                 <Text style={styles.warningText}>
-                  This vault has no recovery key saved. Without the passphrase, encrypted media
-                  cannot be opened. Starting over creates a new local vault; existing encrypted
-                  files stay in Telegram but remain unreadable.
+                  This library has no recovery key. Without your passphrase, locked photos cannot
+                  be opened. Starting over creates a new library; your locked photos stay in
+                  Telegram but cannot be read.
                 </Text>
               </View>
               <Button
-                label="Start over with a new vault"
+                label="Start over with a new library"
                 variant="danger"
                 onPress={onStartOver}
               />
@@ -107,7 +110,7 @@ export function ResetPassphraseModal({
           ) : (
             <>
               <View>
-                <Label>24-word recovery key</Label>
+                <Label>24 recovery words</Label>
                 <TextInput
                   style={[styles.input, styles.wordsInput]}
                   value={words}
@@ -121,7 +124,7 @@ export function ResetPassphraseModal({
               </View>
 
               <View>
-                <Label>New vault passphrase</Label>
+                <Label>New passphrase</Label>
                 <TextInput
                   style={styles.input}
                   value={passphrase}
@@ -149,8 +152,8 @@ export function ResetPassphraseModal({
               </View>
 
               <Text style={styles.hint}>
-                Your 24 words decode the existing vault key, so your photos and channels stay
-                unchanged. Only the passphrase used to unlock this phone changes.
+                Your 24 words reopen the same library, so your photos and channels stay unchanged.
+                Only the passphrase for this phone changes.
               </Text>
 
               {localError ?? error ? <Notice tone="error">{localError ?? error ?? ''}</Notice> : null}
@@ -160,16 +163,16 @@ export function ResetPassphraseModal({
                   fraction={progress ?? 0}
                   label={
                     progress === null
-                      ? 'Recovering the vault key on this phone…'
+                      ? 'Checking your recovery words…'
                       : progress < 1
-                        ? `Deriving the new passphrase key on this phone… ${Math.round(progress * 100)}%`
-                        : 'Reconnecting Telegram…'
+                        ? 'Saving your new passphrase…'
+                        : 'Reconnecting to Telegram…'
                   }
                 />
               ) : null}
 
               <Button
-                label={busy ? 'Recovering vault…' : 'Recover and set new passphrase'}
+                label={busy ? 'Please wait…' : 'Set new passphrase'}
                 icon={<Feather name="key" size={16} color={palette.accentInk} />}
                 busy={busy}
                 onPress={() => void submit()}

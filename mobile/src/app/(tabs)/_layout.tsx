@@ -8,10 +8,7 @@ export default function TabsLayout(): React.JSX.Element {
     <Tabs
       screenOptions={{
         headerShown: false,
-        tabBarStyle: {
-          backgroundColor: palette.bg,
-          borderTopColor: palette.border,
-        },
+        tabBarStyle: { display: 'none' },
         sceneStyle: { backgroundColor: palette.bg },
         tabBarActiveTintColor: palette.accent,
         tabBarInactiveTintColor: palette.muted,
@@ -30,6 +27,7 @@ export default function TabsLayout(): React.JSX.Element {
       <Tabs.Screen
         name="whatsapp"
         options={{
+          href: null,
           title: 'WhatsApp',
           tabBarIcon: ({ focused, size }) => (
             <Feather

@@ -69,16 +69,30 @@ function useOriginal(item: MediaItem, live: boolean): Loaded {
   // Becoming the visible page must not re-run the load (and flash a spinner):
   // only the progress reporting follows the `live` flag.
   const liveRef = useRef(live);
-  liveRef.current = live;
+  useEffect(() => {
+    liveRef.current = live;
+  }, [live]);
+
+  const [prevItem, setPrevItem] = useState(item);
+  if (prevItem !== item) {
+    setPrevItem(item);
+    setState({ ...emptyLoaded, loading: true });
+  }
 
   useEffect(() => {
     let alive = true;
-    setState({ ...emptyLoaded, loading: true });
-    void loadOriginalFile(item, (fraction) => {
-      if (alive && liveRef.current) {
-        setState((current) => ({ ...current, progress: fraction }));
-      }
-    })
+    // Closing the viewer mid-download cancels the decrypt that would otherwise
+    // run on the JS thread for a file nobody is going to look at.
+    const controller = new AbortController();
+    void loadOriginalFile(
+      item,
+      (fraction) => {
+        if (alive && liveRef.current) {
+          setState((current) => ({ ...current, progress: fraction }));
+        }
+      },
+      { signal: controller.signal },
+    )
       .then((file) => {
         if (alive) setState({ loading: false, file, error: null, progress: 1 });
       })
@@ -93,6 +107,7 @@ function useOriginal(item: MediaItem, live: boolean): Loaded {
       });
     return () => {
       alive = false;
+      controller.abort();
     };
   }, [item]);
 
@@ -231,10 +246,10 @@ export function MediaViewer({
   // The strip is scrolled with one animated value, so a page never has to be
   // re-mounted to move: pages are placed at their own index and only the strip
   // scrolls. That is what makes the neighbour follow the finger.
-  const scroll = useRef(new Animated.Value(index * width)).current;
-  const zoomScale = useRef(new Animated.Value(1)).current;
-  const zoomX = useRef(new Animated.Value(0)).current;
-  const zoomY = useRef(new Animated.Value(0)).current;
+  const [scroll] = useState(() => new Animated.Value(index * width));
+  const [zoomScale] = useState(() => new Animated.Value(1));
+  const [zoomX] = useState(() => new Animated.Value(0));
+  const [zoomY] = useState(() => new Animated.Value(0));
   const zoom = useMemo<Zoom>(
     () => ({ scale: zoomScale, x: zoomX, y: zoomY }),
     [zoomScale, zoomX, zoomY],
@@ -260,9 +275,14 @@ export function MediaViewer({
     zoomY.setValue(0);
   }, [zoomScale, zoomX, zoomY]);
 
-  useEffect(() => {
+  const [prevIndex, setPrevIndex] = useState(index);
+  if (prevIndex !== index) {
+    setPrevIndex(index);
     setNote(null);
     setError(null);
+  }
+
+  useEffect(() => {
     resetZoom();
     scrollBaseRef.current = index * width;
     scroll.setValue(index * width);

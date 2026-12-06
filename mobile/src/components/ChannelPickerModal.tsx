@@ -36,6 +36,7 @@ export function ChannelPickerModal({
     createChannel,
     busy,
     error,
+    offline,
   } = useVault();
   const { palette } = useTheme();
   const styles = useStyles(createStyles);
@@ -145,6 +146,11 @@ export function ChannelPickerModal({
             />
           </View>
 
+          {offline ? (
+            <Notice tone="info">
+              You are offline. Showing your saved channels; tap refresh to reconnect.
+            </Notice>
+          ) : null}
           {error ? <Notice tone="error">{error}</Notice> : null}
           {localError ? <Notice tone="error">{localError}</Notice> : null}
 
@@ -189,7 +195,9 @@ export function ChannelPickerModal({
             {filtered.length === 0 && !busy ? (
               <Text style={styles.empty}>
                 {channels.length === 0
-                  ? 'No chats found yet. Create a private one below.'
+                  ? offline
+                    ? 'You are offline. Saved channels will appear when Telegram reconnects.'
+                    : 'No chats found yet. Create a private one below.'
                   : 'No chat matches that search.'}
               </Text>
             ) : null}
@@ -214,6 +222,7 @@ export function ChannelPickerModal({
                 label={busy ? 'Creating…' : 'Create channel'}
                 icon={<Feather name="plus" size={16} color={palette.accentInk} />}
                 busy={busy}
+                disabled={offline}
                 onPress={() => void create()}
               />
             </View>
@@ -222,6 +231,7 @@ export function ChannelPickerModal({
               label="Create new private vault channel"
               variant="secondary"
               icon={<Feather name="plus" size={16} color={palette.ink} />}
+              disabled={offline}
               onPress={() => setShowCreate(true)}
             />
           )}

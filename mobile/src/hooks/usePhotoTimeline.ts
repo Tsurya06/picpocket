@@ -21,6 +21,8 @@ export interface PhotoTimelineApi {
   readonly reload: () => Promise<void>;
   readonly removeItems: (ids: readonly string[]) => void;
   readonly updateItems: (items: readonly MediaItem[]) => void;
+  /** Puts freshly uploaded items on top without refetching the channel. */
+  readonly insertItems: (items: readonly MediaItem[]) => void;
 }
 
 interface PageResult {
@@ -37,8 +39,10 @@ const describe = (failure: unknown): string =>
 export function usePhotoTimeline(options: {
   readonly channelIds: readonly string[];
   readonly enabled: boolean;
+  /** False while Telegram is still connecting: paint cache, skip the network. */
+  readonly online: boolean;
 }): PhotoTimelineApi {
-  const { channelIds, enabled } = options;
+  const { channelIds, enabled, online } = options;
   const key = useMemo(() => [...channelIds].sort().join('|'), [channelIds]);
   const ids = useMemo(() => (key.length === 0 ? [] : key.split('|')), [key]);
 
@@ -54,6 +58,20 @@ export function usePhotoTimeline(options: {
     setItems(next);
     return next;
   }, []);
+  /**
+   * Caching a page means `JSON.stringify` of a few hundred items plus a SQLite
+   * write. Running that inside the fetch handler stalls the frame that paints
+   * the new grid, so it is queued behind the current interaction instead.
+   */
+  const scheduleCacheWrite = useCallback(
+    (channelId: string, cached: readonly MediaItem[]): void => {
+      setTimeout(() => {
+        void saveTimelineCache(channelId, cached).catch(() => undefined);
+      }, 0);
+    },
+    [],
+  );
+
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,6 +83,8 @@ export function usePhotoTimeline(options: {
   const cursors = useRef(new Map<string, TimelineOffset | null>());
   const generation = useRef(0);
   const busy = useRef(false);
+  /** Whether the previous effect run had a Telegram socket. */
+  const wasOnline = useRef(false);
   /** Which channel set the current items belong to. */
   const lastKey = useRef<string | null>(null);
   /**
@@ -114,24 +134,30 @@ export function usePhotoTimeline(options: {
       const cached = next
         .filter((item) => item.channelId === result.channelId)
         .slice(0, CACHE_LIMIT);
-      void saveTimelineCache(result.channelId, cached).catch(() => undefined);
+      scheduleCacheWrite(result.channelId, cached);
     }
     setSkipped((current) => (mode === 'merge' ? current + missing : missing));
     setHasMore([...cursors.current.values()].some((cursor) => cursor !== null));
     if (firstError) setError(firstError);
-  }, []);
+  }, [commitItems, scheduleCacheWrite]);
 
   useEffect(() => {
+    const cameOnline = online && !wasOnline.current;
+    wasOnline.current = online;
     if (!enabled || ids.length === 0) {
-      generation.current += 1;
+      const resetGen = generation.current + 1;
+      generation.current = resetGen;
       lastKey.current = null;
       cursors.current = new Map();
-      commitItems(() => []);
-      setSkipped(0);
-      setLoading(false);
-      setLoadingMore(false);
-      setHasMore(false);
-      setError(null);
+      void Promise.resolve().then(() => {
+        if (generation.current !== resetGen) return;
+        commitItems(() => []);
+        setSkipped(0);
+        setLoading(false);
+        setLoadingMore(false);
+        setHasMore(false);
+        setError(null);
+      });
       return;
     }
 
@@ -142,19 +168,18 @@ export function usePhotoTimeline(options: {
     // A reload keeps the grid on screen; only a different channel set starts
     // from an empty list. Clearing here made one refresh look like several.
     const channelChanged = lastKey.current !== key;
-    lastKey.current = key;
-    if (channelChanged) {
-      removedIds.current = new Set();
-      commitItems(() => []);
-      setSkipped(0);
-    }
-    setLoading(true);
-    setLoadingMore(false);
-    setHasMore(false);
-    setError(null);
 
     // Paint the last known page immediately on a fresh open, then refresh.
     void (async () => {
+      if (channelChanged) {
+        removedIds.current = new Set();
+        commitItems(() => []);
+        setSkipped(0);
+      }
+      setLoading(true);
+      setLoadingMore(false);
+      setHasMore(false);
+      setError(null);
       if (channelChanged) {
         const cached = await Promise.all(
           ids.map(async (id) => ({ id, items: await loadTimelineCache<MediaItem>(id) })),
@@ -164,6 +189,28 @@ export function usePhotoTimeline(options: {
           .flatMap((entry) => entry.items)
           .sort((a, b) => b.takenAt - a.takenAt);
         if (offline.length > 0) commitItems(() => offline);
+      }
+      // Mark the channel set as painted only after the cache read, so an
+      // interrupted first read (Telegram connecting mid-load) still gets its
+      // cache paint from the next run instead of being skipped.
+      lastKey.current = key;
+
+      // The gallery was already painted from disk while the socket opened.
+      // Do not hit the network just because Telegram came up; the silent
+      // periodic/foreground refresh fetches new pages without replacing the
+      // cached view the user is looking at.
+      if (cameOnline && itemsRef.current.length > 0) {
+        busy.current = false;
+        setLoading(false);
+        return;
+      }
+
+      // No socket yet: stop after the cached paint. The effect runs again when
+      // `online` flips, so the refresh needs no timer or retry loop.
+      if (!online) {
+        busy.current = false;
+        setLoading(false);
+        return;
       }
 
       const results = await Promise.all(ids.map((id) => fetchPage(id)));
@@ -175,10 +222,10 @@ export function usePhotoTimeline(options: {
     })();
     // `ids` is derived from the sorted channel key, so the key is the real dep.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apply, enabled, fetchPage, key, reloadToken]);
+  }, [apply, enabled, fetchPage, key, online, reloadToken]);
 
   const loadMore = useCallback(async () => {
-    if (!enabled || busy.current) return;
+    if (!enabled || !online || busy.current) return;
     const pending = [...cursors.current.entries()].filter(([, cursor]) => cursor !== null);
     if (pending.length === 0) return;
 
@@ -195,7 +242,7 @@ export function usePhotoTimeline(options: {
       busy.current = false;
       if (generation.current === current) setLoadingMore(false);
     }
-  }, [apply, enabled, fetchPage]);
+  }, [apply, enabled, fetchPage, online]);
 
   // Several things ask for a refresh at once (vault keys, an upload, pull to
   // refresh). Coalescing them into one fetch stops the grid reloading twice.
@@ -220,24 +267,32 @@ export function usePhotoTimeline(options: {
     const set = new Set(removing);
     const next = commitItems((current) => current.filter((item) => !set.has(item.id)));
     for (const id of ids) {
-      void saveTimelineCache(
-        id,
-        next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT),
-      ).catch(() => undefined);
+      scheduleCacheWrite(id, next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT));
     }
-  }, [CACHE_LIMIT, commitItems, ids]);
+  }, [CACHE_LIMIT, commitItems, ids, scheduleCacheWrite]);
 
   const updateItems = useCallback((updates: readonly MediaItem[]) => {
     if (updates.length === 0) return;
     const byId = new Map(updates.map((item) => [item.id, item]));
     const next = commitItems((current) => current.map((item) => byId.get(item.id) ?? item));
     for (const id of ids) {
-      void saveTimelineCache(
-        id,
-        next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT),
-      ).catch(() => undefined);
+      scheduleCacheWrite(id, next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT));
     }
-  }, [CACHE_LIMIT, commitItems, ids]);
+  }, [CACHE_LIMIT, commitItems, ids, scheduleCacheWrite]);
+
+  const insertItems = useCallback(
+    (incoming: readonly MediaItem[]) => {
+      if (incoming.length === 0) return;
+      const next = commitItems((current) => mergeTimelineItems(current, incoming, 'merge'));
+      for (const id of ids) {
+        scheduleCacheWrite(
+          id,
+          next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT),
+        );
+      }
+    },
+    [CACHE_LIMIT, commitItems, ids, scheduleCacheWrite],
+  );
 
   return {
     items,
@@ -250,5 +305,6 @@ export function usePhotoTimeline(options: {
     reload,
     removeItems,
     updateItems,
+    insertItems,
   };
 }

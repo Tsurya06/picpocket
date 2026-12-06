@@ -1,37 +1,40 @@
 /**
- * "Folder sync" card on the Photos tab: pick Camera / Download / DCIM once,
- * then new photos, videos and files upload on their own, with a daily or
- * weekly schedule and a progress bar for the run.
+ * Folder sync row on the Photos tab.
  *
- * The card starts folded so the timeline keeps the screen: the top row shows
- * the folder and its schedule, and tapping it opens the settings.
+ * One compact line is the whole default state: the folder, and what sync is
+ * doing. Everything else (schedule, buttons, notes) only exists while the row
+ * is open, so the gallery keeps the screen.
  */
-import { useEffect, useState, type JSX } from 'react';
+import { useState, type JSX } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import Feather from '@expo/vector-icons/Feather';
 import { useTheme } from '../theme';
-import { Button, Card, Chip, Label, Notice, ProgressBar, Row, Segmented, Toggle } from '../ui';
-import { useFolderSync } from '../lib/folders/useFolderSync';
+import { Button, Chip, ProgressBar, Row, Segmented, Toggle } from '../ui';
+import type { FolderSyncController } from '../lib/folders/useFolderSync';
 import { normalizeSyncTime } from '../lib/schedule';
+import type { FolderSyncProgress } from '../lib/folders/types';
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-const formatNextRun = (at: number | null): string => {
-  if (at === null) return '';
+const formatBackgroundAt = (at: number | null): string => {
+  if (at === null) return 'Android picks the moment';
   const date = new Date(at);
-  return `Next check ${date.toLocaleDateString(undefined, { weekday: 'short' })} at ${date.toLocaleTimeString(
+  return `${date.toLocaleDateString(undefined, { weekday: 'short' })} ${date.toLocaleTimeString(
     undefined,
     { hour: '2-digit', minute: '2-digit' },
   )}`;
 };
 
+const progressText = (progress: FolderSyncProgress): string =>
+  progress.phase === 'scanning'
+    ? `Looking for new files · ${progress.done} found`
+    : `Uploading ${Math.min(progress.done + 1, progress.total)} of ${progress.total}`;
+
 export interface FolderSyncCardProps {
-  readonly channelId: string | null;
-  readonly encrypt: boolean;
-  readonly onSynced: () => void;
+  readonly controller: FolderSyncController;
 }
 
-export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardProps): JSX.Element {
+export function FolderSyncCard({ controller }: FolderSyncCardProps): JSX.Element {
   const { palette } = useTheme();
   const [open, setOpen] = useState(false);
   const {
@@ -41,8 +44,11 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
     progress,
     error,
     notice,
+    diagnostics,
     nextRunAt,
+    channelId,
     chooseFolder,
+    removeFolder,
     forgetFolder,
     setAutoSync,
     setSchedule,
@@ -51,10 +57,14 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
     syncNow,
     checkNow,
     stop,
-  } = useFolderSync({ channelId, encrypt, onSynced });
+  } = controller;
 
   const [timeDraft, setTimeDraft] = useState(settings.time);
-  useEffect(() => setTimeDraft(settings.time), [settings.time]);
+  const [prevTime, setPrevTime] = useState(settings.time);
+  if (prevTime !== settings.time) {
+    setPrevTime(settings.time);
+    setTimeDraft(settings.time);
+  }
 
   const progressFraction =
     progress === null
@@ -62,90 +72,130 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
       : progress.phase === 'scanning' || progress.total === 0
         ? 0
         : (progress.done + progress.fraction) / progress.total;
-  const progressLabel =
-    progress === null
-      ? undefined
-      : progress.phase === 'scanning'
-        ? `Scanning folder — ${progress.done} files found`
-        : `Uploading ${Math.min(progress.done + 1, progress.total)} of ${progress.total} · ${progress.currentName}`;
 
-  const summary = !settings.folder
-    ? 'Tap to choose the folder once'
-    : settings.autoSync
-      ? `${settings.schedule === 'weekly' ? `Every ${WEEKDAYS[settings.weekday]}` : 'Daily'} at ${settings.time}`
-      : 'Sync only when you tap Sync now';
+  const folderCount = settings.folders.length;
+
+  const status = progress
+    ? progressText(progress)
+    : checking
+      ? 'Checking the folders…'
+      : folderCount === 0
+        ? 'Back up a folder once'
+        : !settings.autoSync
+          ? 'Off · tap to sync'
+          : 'Automatic · new files upload as you add them';
+
+  const note = error ?? (checking ? null : notice ?? settings.lastNote);
 
   return (
-    <Card
-      title="Folder sync"
-      subtitle="Pick Camera, Download or DCIM once. New photos, videos and files are uploaded automatically; ones already uploaded are skipped."
-    >
+    <View style={[styles.container, { borderColor: palette.border, backgroundColor: palette.surface }]}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
         accessibilityLabel={open ? 'Hide folder sync settings' : 'Show folder sync settings'}
         onPress={() => setOpen((value) => !value)}
-        style={styles.summaryRow}
+        style={styles.row}
       >
-        <View style={styles.summaryText}>
-          <Text style={[styles.folderName, { color: palette.ink }]} numberOfLines={1}>
-            {settings.folder ? settings.folder.name : 'No folder selected'}
-          </Text>
-          <Text style={[styles.path, { color: palette.muted }]} numberOfLines={1}>
-            {summary}
-          </Text>
-        </View>
-        <View style={styles.chevron}>
+        <View style={[styles.icon, { backgroundColor: palette.accentSoft }]}>
           <Feather
-            name={open ? 'chevron-up' : 'chevron-down'}
-            size={17}
-            color={palette.muted}
+            name={busy ? 'upload-cloud' : 'folder'}
+            size={15}
+            color={palette.accent}
           />
         </View>
+        <View style={styles.copy}>
+          <Text style={[styles.title, { color: palette.ink }]} numberOfLines={1}>
+            {folderCount === 0
+              ? 'Folder backup'
+              : folderCount === 1
+                ? (settings.folders[0]?.name ?? 'Folder backup')
+                : `${folderCount} folders`}
+          </Text>
+          <Text style={[styles.status, { color: palette.muted }]} numberOfLines={1}>
+            {status}
+          </Text>
+        </View>
+        <Feather name={open ? 'chevron-up' : 'chevron-down'} size={17} color={palette.muted} />
       </Pressable>
 
-      {progress ? <ProgressBar fraction={progressFraction} label={progressLabel} /> : null}
-      {!busy && !checking && !open && settings.lastNote ? (
-        <Text style={[styles.path, { color: palette.muted }]} numberOfLines={2}>
-          {settings.lastNote}
+      {progress ? (
+        <View style={styles.progress}>
+          <ProgressBar fraction={progressFraction} />
+        </View>
+      ) : null}
+
+      {!open && note ? (
+        <Text
+          style={[styles.inlineNote, { color: error ? palette.danger : palette.muted }]}
+          numberOfLines={2}
+        >
+          {note}
         </Text>
       ) : null}
 
       {open ? (
-        <>
-          <View style={styles.folderRow}>
-            <View style={styles.summaryText}>
-              <Text style={[styles.folderName, { color: palette.ink }]} numberOfLines={1}>
-                {settings.folder ? settings.folder.name : 'No folder selected'}
-              </Text>
-              {settings.folder ? (
-                <Text style={[styles.path, { color: palette.muted }]} numberOfLines={1}>
-                  {settings.folder.uri}
-                </Text>
-              ) : null}
-            </View>
+        <View style={styles.body}>
+          <Row>
             <Button
-              label={settings.folder ? 'Change' : 'Choose'}
+              label={folderCount === 0 ? 'Choose folder' : 'Add folder'}
               small
               variant="secondary"
               icon={<Feather name="folder" size={14} color={palette.ink} />}
               onPress={() => void chooseFolder()}
             />
-          </View>
+            {folderCount > 0 ? (
+              <Button
+                label={busy ? 'Syncing…' : 'Sync now'}
+                small
+                busy={busy}
+                disabled={!channelId || checking}
+                onPress={syncNow}
+              />
+            ) : null}
+            {busy ? <Button label="Stop" small variant="danger" onPress={stop} /> : null}
+          </Row>
 
-          {!channelId ? <Notice tone="info">Select a vault channel in Settings first.</Notice> : null}
+          {!channelId ? (
+            <Text style={[styles.hint, { color: palette.danger }]}>
+              Pick a vault channel first, in Settings.
+            </Text>
+          ) : null}
 
-          {settings.folder ? (
+          {folderCount > 1 ? (
+            <View style={styles.folderList}>
+              {settings.folders.map((folder) => (
+                <View key={folder.uri} style={styles.folderRow}>
+                  <Feather name="folder" size={13} color={palette.muted} />
+                  <Text style={[styles.folderName, { color: palette.ink }]} numberOfLines={1}>
+                    {folder.name}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Stop backing up ${folder.name}`}
+                    hitSlop={8}
+                    onPress={() => void removeFolder(folder.uri)}
+                  >
+                    <Feather name="x" size={15} color={palette.muted} />
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {folderCount > 0 ? (
             <>
               <Toggle
-                label="Automatic sync"
-                description="Runs in the background at the time below; also checks when you open the app."
+                label="Automatic"
+                description="New files upload while the app is open; the background check below catches the rest."
                 value={settings.autoSync}
                 onValueChange={(next) => void setAutoSync(next)}
               />
 
               {settings.autoSync ? (
-                <>
+                <View style={styles.schedule}>
+                  <Text style={[styles.hint, { color: palette.muted }]}>
+                    Background check · {formatBackgroundAt(nextRunAt)}
+                  </Text>
                   <Segmented
                     options={[
                       { value: 'daily', label: 'Daily' },
@@ -166,76 +216,90 @@ export function FolderSyncCard({ channelId, encrypt, onSynced }: FolderSyncCardP
                       ))}
                     </Row>
                   ) : null}
-                  <View style={styles.timeRow}>
-                    <View style={styles.timeInputWrap}>
-                      <Label>Time (HH:MM)</Label>
-                      <TextInput
-                        style={[styles.timeInput, { color: palette.ink, borderColor: palette.border }]}
-                        value={timeDraft}
-                        onChangeText={setTimeDraft}
-                        onEndEditing={() => void setTime(normalizeSyncTime(timeDraft))}
-                        keyboardType="numbers-and-punctuation"
-                        placeholder="03:00"
-                        placeholderTextColor={palette.muted}
-                      />
-                    </View>
-                    <Text style={[styles.path, { color: palette.muted }]}>{formatNextRun(nextRunAt)}</Text>
-                  </View>
-                </>
+                  <TextInput
+                    style={[styles.timeInput, { color: palette.ink, borderColor: palette.border }]}
+                    value={timeDraft}
+                    onChangeText={setTimeDraft}
+                    onEndEditing={() => void setTime(normalizeSyncTime(timeDraft))}
+                    keyboardType="numbers-and-punctuation"
+                    placeholder="03:00"
+                    placeholderTextColor={palette.muted}
+                  />
+                </View>
               ) : null}
 
               <Row>
                 <Button
-                  label={busy ? 'Syncing…' : 'Sync now'}
-                  small={!busy}
-                  busy={busy}
-                  disabled={!channelId || checking}
-                  onPress={syncNow}
-                />
-                <Button
-                  label={checking ? 'Checking…' : 'Check folder'}
+                  label={checking ? 'Checking…' : 'Check folders'}
                   small
-                  variant="secondary"
+                  variant="ghost"
                   busy={checking}
                   disabled={busy}
                   onPress={checkNow}
                 />
-                {busy ? <Button label="Stop" small variant="danger" onPress={stop} /> : null}
+                <Button
+                  label="Remove all"
+                  small
+                  variant="ghost"
+                  onPress={() => void forgetFolder()}
+                />
               </Row>
 
-              {error ? <Notice tone="error">{error}</Notice> : null}
-              {notice ? <Notice tone="success">{notice}</Notice> : null}
-              {!notice && settings.lastNote ? (
-                <Text style={[styles.path, { color: palette.muted }]}>{settings.lastNote}</Text>
+              {notice ? <Text style={[styles.hint, { color: palette.success }]}>{notice}</Text> : null}
+              {error ? <Text style={[styles.hint, { color: palette.danger }]}>{error}</Text> : null}
+              {diagnostics.length > 0 ? (
+                <View style={styles.diagnostics}>
+                  {diagnostics.map((line, index) => (
+                    <Text
+                      key={`${index}-${line}`}
+                      selectable
+                      style={[styles.diagnosticLine, { color: palette.muted }]}
+                    >
+                      {line}
+                    </Text>
+                  ))}
+                </View>
               ) : null}
-              <Text style={[styles.path, { color: palette.muted }]}>
-                Android's own folder picker shows folders only, so a folder can look empty there and still
-                hold photos. Files above 100 MB are skipped. Background runs can be delayed by Android to
-                save battery; opening the app catches up.
-              </Text>
-              <Button label="Forget folder" small variant="ghost" onPress={() => void forgetFolder()} />
             </>
-          ) : null}
-        </>
+          ) : (
+            <Text style={[styles.hint, { color: palette.muted }]}>
+              Camera, Download or DCIM — everything in it is encrypted and uploaded once.
+            </Text>
+          )}
+        </View>
       ) : null}
-    </Card>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  summaryRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 4 },
-  summaryText: { flex: 1, gap: 2 },
-  chevron: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
-  folderRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  folderName: { fontSize: 14, fontWeight: '600' },
-  path: { fontSize: 11, lineHeight: 16, opacity: 0.7 },
-  timeRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 12 },
-  timeInputWrap: { width: 110 },
+  container: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 40 },
+  icon: { width: 30, height: 30, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
+  copy: { flex: 1, gap: 1 },
+  title: { fontSize: 13.5, fontWeight: '600' },
+  status: { fontSize: 11.5 },
+  progress: { marginTop: 6 },
+  inlineNote: { fontSize: 11, lineHeight: 15, marginTop: 2 },
+  body: { gap: 10, marginTop: 10 },
+  schedule: { gap: 8 },
+  hint: { fontSize: 11, lineHeight: 16 },
+  diagnostics: { gap: 2 },
+  folderList: { gap: 6 },
+  folderRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  folderName: { flex: 1, fontSize: 12.5 },
+  diagnosticLine: { fontSize: 10, lineHeight: 14 },
   timeInput: {
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 10,
     paddingHorizontal: 10,
     paddingVertical: 8,
     fontSize: 15,
+    width: 110,
   },
 });

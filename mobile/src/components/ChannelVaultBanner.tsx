@@ -2,7 +2,7 @@
  * Non-intrusive prompt for a shared channel sealed with another vault
  * passphrase. Unlocking one channel never replaces the primary vault.
  */
-import { useEffect, useState, type JSX } from 'react';
+import { useState, type JSX } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import Feather from '@expo/vector-icons/Feather';
 import { Button } from '../ui';
@@ -39,16 +39,13 @@ export function ChannelVaultBanner({
   const knownLocked = channels.length > 0;
   const targets = knownLocked ? channels : settled && skipped > 0 ? candidates : [];
 
-  const [channelId, setChannelId] = useState(targets[0]?.id ?? '');
+  const [selectedId, setSelectedId] = useState(targets[0]?.id ?? '');
+  const channelId = targets.some((channel) => channel.id === selectedId)
+    ? selectedId
+    : (targets[0]?.id ?? '');
   const [passphrase, setPassphrase] = useState('');
   const [busy, setBusy] = useState(false);
   const [opened, setOpened] = useState(false);
-
-  useEffect(() => {
-    if (!targets.some((channel) => channel.id === channelId)) {
-      setChannelId(targets[0]?.id ?? '');
-    }
-  }, [channelId, targets]);
 
   if (targets.length === 0) return null;
 
@@ -76,8 +73,8 @@ export function ChannelVaultBanner({
       </View>
       <Text style={styles.body}>
         {knownLocked
-          ? 'This channel uses a passphrase that differs from your main vault. Enter it for this session to unlock just this channel — your main vault and passphrase stay unchanged. It is not saved, so you will be asked again after a lock or restart.'
-          : `${skipped} item${skipped === 1 ? ' is' : 's are'} sealed with a key this phone has not derived yet. If you set a different vault passphrase on this device, enter the passphrase used when the channel was created.`}
+          ? 'This channel uses a different passphrase from your main library. Enter it to unlock these photos for now — your main passphrase stays unchanged. It is not saved, so you will be asked again after a lock or restart.'
+          : `${skipped} item${skipped === 1 ? ' uses' : 's use'} a passphrase this phone does not have yet. If you set a different passphrase on this device, enter the one used for this channel.`}
       </Text>
 
       {opened && skipped === 0 ? (
@@ -86,9 +83,9 @@ export function ChannelVaultBanner({
 
       {opened && skipped > 0 ? (
         <Text style={styles.error}>
-          That passphrase unlocked a key for this channel, but {skipped} item
-          {skipped === 1 ? ' is' : 's are'} sealed with another key. Enter the other passphrase
-          below.
+          That passphrase opened part of this channel, but {skipped} item
+          {skipped === 1 ? ' still needs' : 's still need'} another passphrase. Enter the other
+          passphrase below.
         </Text>
       ) : null}
 
@@ -101,7 +98,7 @@ export function ChannelVaultBanner({
                 return (
                   <Pressable
                     key={target.id}
-                    onPress={() => setChannelId(target.id)}
+                    onPress={() => setSelectedId(target.id)}
                     style={[styles.channelChip, active && styles.channelChipActive]}
                   >
                     <Text

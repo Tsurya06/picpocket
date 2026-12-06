@@ -1,0 +1,307 @@
+/**
+ * The "what is on this phone" half of the Photos tab.
+ *
+ * It lists the files that are actually in the folders the user chose, and marks
+ * the ones the vault already has. Nothing is uploaded from here unless the user
+ * taps a photo (or "Upload all"), which is exactly the Google Photos split
+ * between the cloud library and the device: you can see everything, and you
+ * decide what goes up.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Directory } from 'expo-file-system';
+import { listFolderFiles } from '../db';
+import { scanFolder } from './scan';
+import { uploadFolderFile } from './sync';
+import type { FolderFile, FolderRef } from './types';
+
+export interface LocalPhoto {
+  readonly id: string;
+  readonly folderUri: string;
+  readonly folderName: string;
+  readonly file: FolderFile;
+  /** Already in the vault (same path, same size and timestamp). */
+  readonly uploaded: boolean;
+}
+
+export interface LocalLibrary {
+  readonly items: readonly LocalPhoto[];
+  readonly loading: boolean;
+  readonly error: string | null;
+  /** Id of the photo currently leaving the phone, if any. */
+  readonly uploadingId: string | null;
+  readonly pending: number;
+  readonly refresh: () => void;
+  readonly upload: (photo: LocalPhoto) => void;
+  readonly uploadAll: () => void;
+  readonly stop: () => void;
+}
+
+interface Options {
+  readonly folders: readonly FolderRef[];
+  readonly channelId: string | null;
+  readonly encrypt: boolean;
+  /** Changes after every sync so the grid re-reads the upload index. */
+  readonly revision: number;
+  readonly enabled: boolean;
+  /** Called with the uploaded photo and its new message id. */
+  readonly onUploaded: (photo: LocalPhoto, messageId: number) => void;
+}
+
+const PAUSE_MS = 350;
+
+/** The last completed read of the folders, kept across tab switches. */
+let lastLoad: { key: string; revision: number; items: readonly LocalPhoto[] } | null = null;
+/** Cleared when a photo uploads, so the next visit re-reads the index. */
+export const forgetLocalLibrary = (): void => {
+  lastLoad = null;
+};
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+export function useLocalLibrary(options: Options): LocalLibrary {
+  const { folders, channelId, encrypt, revision, enabled, onUploaded } = options;
+  const [items, setItems] = useState<readonly LocalPhoto[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [uploadingId, setUploadingId] = useState<string | null>(null);
+  const [token, setToken] = useState(0);
+
+  const aliveRef = useRef(true);
+  const uploadingRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const itemsRef = useRef<readonly LocalPhoto[]>([]);
+  const foldersRef = useRef(folders);
+  useEffect(() => {
+    itemsRef.current = items;
+    foldersRef.current = folders;
+  }, [folders, items]);
+
+  const [prevEnabled, setPrevEnabled] = useState(enabled);
+  if (prevEnabled !== enabled) {
+    setPrevEnabled(enabled);
+    if (!enabled) setLoading(false);
+  }
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const refresh = useCallback(() => {
+    forgetLocalLibrary();
+    setToken((value) => value + 1);
+  }, []);
+
+  const folderKey = folders.map((folder) => folder.uri).join('|');
+
+  useEffect(() => {
+    if (!enabled) {
+      // Keep what was read last time: switching tabs back should be instant.
+      return;
+    }
+    if (!channelId || folderKey.length === 0) {
+      void Promise.resolve().then(() => {
+        if (!aliveRef.current) return;
+        setItems([]);
+        setLoading(false);
+      });
+      return;
+    }
+    let alive = true;
+    const controller = new AbortController();
+    const cacheKey = `${channelId}|${folderKey}`;
+
+    // Already read these folders at this revision: show them at once and do not
+    // scan again. That is what made every tab switch wait a second.
+    const cached = lastLoad !== null && lastLoad.key === cacheKey && lastLoad.revision === revision;
+    if (cached && lastLoad) {
+      const cachedItems = lastLoad.items;
+      void Promise.resolve().then(() => {
+        if (!alive) return;
+        setItems(cachedItems);
+        setLoading(false);
+      });
+      return () => {
+        alive = false;
+        controller.abort();
+      };
+    }
+
+    // Listing a folder is a blocking native call, so it starts only after the
+    // tab switch has painted instead of inside the tap.
+    const timer = setTimeout(() => {
+      setLoading(true);
+      setError(null);
+      void (async () => {
+      try {
+        const next: LocalPhoto[] = [];
+        let lastPush = 0;
+        for (const folder of foldersRef.current) {
+          if (controller.signal.aborted) return;
+          const rows = await listFolderFiles(folder.uri, channelId);
+          const known = new Map<string, { size: number; modifiedAt: number }>(
+            rows.map((row) => [row.path, { size: row.size, modifiedAt: row.modifiedAt }]),
+          );
+          const indexed = new Map(rows.map((row) => [row.path, row]));
+          // `fast` only lists names (one native call per folder instead of one
+          // per file); a photo's real size and time are read when it uploads.
+          const toPhoto = (file: FolderFile): LocalPhoto => {
+            const row = indexed.get(file.path);
+            return {
+              id: `${folder.uri}#${file.path}`,
+              folderUri: folder.uri,
+              folderName: folder.name,
+              file,
+              uploaded:
+                row !== undefined && row.deletedAt === undefined && row.signature === file.signature,
+            };
+          };
+          const scan = await scanFolder(new Directory(folder.uri), {
+            known,
+            fast: true,
+            signal: controller.signal,
+            // Tiles appear while the folder is still being read: no spinner
+            // waiting for the whole listing.
+            onFound: (found) => {
+              if (!alive) return;
+              const now = Date.now();
+              if (now - lastPush < 250) return;
+              lastPush = now;
+              if (found.length === next.length) return;
+              const seen = new Set(next.map((photo) => photo.id));
+              for (const file of found) {
+                const photo = toPhoto(file);
+                if (!seen.has(photo.id)) next.push(photo);
+              }
+              setItems([...next]);
+            },
+          });
+          const added = new Set(next.map((photo) => photo.id));
+          for (const file of scan.files) {
+            const photo = toPhoto(file);
+            if (added.has(photo.id)) continue;
+            added.add(photo.id);
+            next.push(photo);
+          }
+        }
+        next.sort((left, right) => {
+          if (right.file.modifiedAt !== left.file.modifiedAt) {
+            return right.file.modifiedAt - left.file.modifiedAt;
+          }
+          // Names without a known timestamp (never uploaded) sort by name, newest photo names first.
+          return right.file.name.localeCompare(left.file.name);
+        });
+        if (alive) {
+          lastLoad = { key: cacheKey, revision, items: next };
+          setItems(next);
+        }
+      } catch (failure) {
+        if (alive && !controller.signal.aborted) {
+          setError(failure instanceof Error ? failure.message : 'Could not read the folders.');
+        }
+      } finally {
+        if (alive) setLoading(false);
+      }
+      })();
+    }, 180);
+
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [channelId, enabled, folderKey, revision, token]);
+
+  const uploadOne = useCallback(
+    async (photo: LocalPhoto, controller: AbortController): Promise<boolean> => {
+      if (!channelId) {
+        setError('Pick a channel in Settings first.');
+        return false;
+      }
+      setUploadingId(photo.id);
+      try {
+        const messageId = await uploadFolderFile({
+          channelId,
+          folderUri: photo.folderUri,
+          file: photo.file,
+          encrypt,
+          signal: controller.signal,
+          onFraction: () => undefined,
+        });
+        if (aliveRef.current) {
+          setItems((current) => {
+            const next = current.map((entry) =>
+              entry.id === photo.id ? { ...entry, uploaded: true } : entry,
+            );
+            if (lastLoad) lastLoad = { ...lastLoad, items: next };
+            return next;
+          });
+        }
+        onUploaded(photo, messageId);
+        return true;
+      } catch (failure) {
+        if (aliveRef.current && !controller.signal.aborted) {
+          setError(failure instanceof Error ? failure.message : 'Upload failed.');
+        }
+        return false;
+      } finally {
+        if (aliveRef.current) setUploadingId(null);
+      }
+    },
+    [channelId, encrypt, onUploaded],
+  );
+
+  const upload = useCallback(
+    (photo: LocalPhoto): void => {
+      if (uploadingRef.current || photo.uploaded) return;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      uploadingRef.current = true;
+      void uploadOne(photo, controller).finally(() => {
+        uploadingRef.current = false;
+        abortRef.current = null;
+      });
+    },
+    [uploadOne],
+  );
+
+  const uploadAll = useCallback((): void => {
+    if (uploadingRef.current) return;
+    const todo = itemsRef.current.filter((item) => !item.uploaded);
+    if (todo.length === 0) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    uploadingRef.current = true;
+    void (async () => {
+      try {
+        for (const photo of todo) {
+          if (controller.signal.aborted) break;
+          const done = await uploadOne(photo, controller);
+          if (!done && controller.signal.aborted) break;
+          await sleep(PAUSE_MS);
+        }
+      } finally {
+        uploadingRef.current = false;
+        abortRef.current = null;
+      }
+    })();
+  }, [uploadOne]);
+
+  const stop = useCallback(() => abortRef.current?.abort(), []);
+
+  return {
+    items,
+    loading,
+    error,
+    uploadingId,
+    pending: items.reduce((count, item) => (item.uploaded ? count : count + 1), 0),
+    refresh,
+    upload,
+    uploadAll,
+    stop,
+  };
+}

@@ -42,8 +42,10 @@ const describe = (failure: unknown): string =>
 export function useChannelVaults(options: {
   readonly channelIds: readonly string[];
   readonly enabled: boolean;
+  /** False while Telegram connects: use cached headers, do not call the network. */
+  readonly online: boolean;
 }): ChannelVaultApi {
-  const { channelIds, enabled } = options;
+  const { channelIds, enabled, online } = options;
   const idKey = useMemo(() => [...channelIds].sort().join('|'), [channelIds]);
   const ids = useMemo(() => (idKey.length === 0 ? [] : idKey.split('|')), [idKey]);
 
@@ -68,9 +70,15 @@ export function useChannelVaults(options: {
 
   useEffect(() => {
     if (!enabled || ids.length === 0) {
-      setStates(new Map());
-      setSettled(true);
-      return;
+      let active = true;
+      void Promise.resolve().then(() => {
+        if (!active) return;
+        setStates(new Map());
+        setSettled(true);
+      });
+      return () => {
+        active = false;
+      };
     }
 
     const run = runRef.current + 1;
@@ -78,16 +86,16 @@ export function useChannelVaults(options: {
     let cancelled = false;
     const alive = (): boolean => !cancelled && runRef.current === run;
 
-    // Keep anything already resolved instead of flashing "checking".
-    setStates((current) => {
-      const next = new Map<string, ChannelVaultState>();
-      for (const id of ids) next.set(id, current.get(id) ?? 'checking');
-      return next;
-    });
-    setSettled(false);
-    setError(null);
-
     void (async () => {
+      // Keep anything already resolved instead of flashing "checking".
+      setStates((current) => {
+        const next = new Map<string, ChannelVaultState>();
+        for (const id of ids) next.set(id, current.get(id) ?? 'checking');
+        return next;
+      });
+      setSettled(false);
+      setError(null);
+
       const profile = await getJsonSetting<VaultProfile>('vaultProfile');
       if (!alive() || !profile) return;
       let opened = 0;
@@ -109,6 +117,11 @@ export function useChannelVaults(options: {
             mark(channelId, 'ready');
             continue;
           }
+
+          // Offline: a cached header may still open the channel, but there is
+          // nothing to fetch. Leave the rest as "checking" instead of claiming
+          // it is locked with another passphrase.
+          if (!online) continue;
 
           const headers = await telegramService.findChannelHeaders(channelId);
           if (!alive()) return;
@@ -185,7 +198,7 @@ export function useChannelVaults(options: {
     return () => {
       cancelled = true;
     };
-  }, [enabled, ids, mark, recheckToken]);
+  }, [enabled, ids, mark, online, recheckToken]);
 
   /**
    * Unlocks one channel for this session. Works even without a cached header:

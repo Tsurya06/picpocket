@@ -5,6 +5,7 @@ import { useRouter } from 'expo-router';
 import { useVault } from '../../state/VaultProvider';
 import { ChannelPickerModal } from '../../components/ChannelPickerModal';
 import { TopBar } from '../../components/TopBar';
+import { useTabSwipe } from '../../hooks/useTabSwipe';
 import { scanWhatsAppDirectory } from '../../lib/whatsapp/scan';
 import {
   loadRemoteWhatsAppBackup,
@@ -53,9 +54,12 @@ export default function WhatsAppScreen(): JSX.Element {
     lastSyncAt,
     markSynced,
     account,
+    offline,
     selectedChannels,
   } = useVault();
   const router = useRouter();
+  // Swipe right anywhere on this tab to return to Photos.
+  const tabSwipe = useTabSwipe({ previous: '/' });
   const [pickerOpen, setPickerOpen] = useState(false);
 
   const [scan, setScan] = useState<DirectoryScan | null>(null);
@@ -68,13 +72,16 @@ export default function WhatsAppScreen(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [timeDraft, setTimeDraft] = useState(scheduleTime);
+  const [prevScheduleTime, setPrevScheduleTime] = useState(scheduleTime);
+  if (prevScheduleTime !== scheduleTime) {
+    setPrevScheduleTime(scheduleTime);
+    setTimeDraft(scheduleTime);
+  }
   const [lastAutoNote, setLastAutoNote] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const runningRef = useRef(false);
   const autoRanRef = useRef(false);
-
-  useEffect(() => setTimeDraft(scheduleTime), [scheduleTime]);
 
   useEffect(() => {
     void getSetting(WHATSAPP_LAST_NOTE_KEY)
@@ -241,14 +248,14 @@ export default function WhatsAppScreen(): JSX.Element {
   /* Daily check: only runs while the app is open, which is all a phone app can
      promise without a background task. */
   useEffect(() => {
-    if (autoRanRef.current || !autoSync || !folder || !channel) return;
+    if (autoRanRef.current || !autoSync || !folder || !channel || !account) return;
     if (!isSyncDue(lastSyncAt, scheduleTime)) return;
     autoRanRef.current = true;
     void (async () => {
       const result = await scanOnly();
       if (result) await runBackup(result);
     })();
-  }, [autoSync, channel, folder, lastSyncAt, runBackup, scanOnly, scheduleTime]);
+  }, [account, autoSync, channel, folder, lastSyncAt, runBackup, scanOnly, scheduleTime]);
 
   const disabledReason = !channel
     ? 'Select a vault channel in Settings first.'
@@ -257,13 +264,14 @@ export default function WhatsAppScreen(): JSX.Element {
       : null;
 
   return (
-    <Screen style={styles.screen}>
+    <Screen style={styles.screen} {...tabSwipe}>
       <TopBar
         mode="whatsapp"
         query=""
         onQueryChange={() => undefined}
         accountName={account?.displayName ?? 'Vault'}
         syncing={busy !== null}
+        offline={offline}
         vaultLabel={
           selectedChannels.length > 1
             ? `${selectedChannels.length} channels`
@@ -273,6 +281,9 @@ export default function WhatsAppScreen(): JSX.Element {
         onOpenSettings={() => router.push('/settings')}
       />
       <ScrollView contentContainerStyle={styles.content}>
+        {offline ? (
+          <Notice tone="info">You are offline. Backup and restore need Telegram.</Notice>
+        ) : null}
         {disabledReason ? <Notice tone="info">{disabledReason}</Notice> : null}
         {error ? <Notice tone="error">{error}</Notice> : null}
         {note ? <Notice tone="success">{note}</Notice> : null}
@@ -429,7 +440,7 @@ export default function WhatsAppScreen(): JSX.Element {
             <ProgressBar fraction={progress.fraction} label={progress.label} />
           ) : null}
           <Text style={styles.warn}>
-            Media is stored encrypted in Telegram but is not copied back into WhatsApp's media folders, so old
+            Media is stored encrypted in Telegram but is not copied back into WhatsApp&apos;s media folders, so old
             photos stay inside PicPocket until you open them here.
           </Text>
         </Card>

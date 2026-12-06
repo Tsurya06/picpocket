@@ -21,6 +21,14 @@ interface PackedGroup {
   readonly items: MediaItem[];
 }
 
+/**
+ * Unsealing a page is CPU work on the JS thread. Handing control back to the
+ * event loop every few items keeps taps and scrolling responsive while a
+ * channel loads.
+ */
+const yieldToUi = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+const YIELD_EVERY = 8;
+
 export async function fetchTimelinePage(
   channelId: string,
   offset?: TimelineOffset,
@@ -33,7 +41,10 @@ export async function fetchTimelinePage(
   let skipped = 0;
 
   const decoded: MediaItem[] = [];
-  for (const descriptor of batch.descriptors) {
+  for (let index = 0; index < batch.descriptors.length; index += 1) {
+    const descriptor = batch.descriptors[index];
+    if (!descriptor) continue;
+    if (index > 0 && index % YIELD_EVERY === 0) await yieldToUi();
     const base = {
       id: `${descriptor.channelId}:${descriptor.messageId}`,
       channelId: descriptor.channelId,

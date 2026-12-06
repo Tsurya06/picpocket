@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Image,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -46,6 +47,11 @@ export function Onboarding(): React.JSX.Element {
     recoverySetup,
     qr,
     qrScanned,
+    biometric,
+    biometricEnabled,
+    stayUnlocked,
+    unlockWithBiometrics,
+    cancelUnlock,
     unlockVault,
     confirmRecoverySetup,
     cancelRecoverySetup,
@@ -61,7 +67,6 @@ export function Onboarding(): React.JSX.Element {
   const { mode, palette, toggle } = useTheme();
   const styles = useStyles(createStyles);
 
-  const [passphrase, setPassphrase] = useState('');
   const [showSecret, setShowSecret] = useState(false);
   const [phone, setPhone] = useState('');
   const [country, setCountry] = useState<Country>(detectDefaultCountry);
@@ -78,6 +83,58 @@ export function Onboarding(): React.JSX.Element {
   useEffect(() => {
     if (busy) Keyboard.dismiss();
   }, [busy]);
+
+  /*
+   * With fingerprint unlock set up the passphrase stays hidden: the unlock
+   * screen asks the phone right away, and typing is only offered when that
+   * prompt is dismissed or does not match. "Stay unlocked" already opens the
+   * vault by itself, so a second prompt there would only be noise.
+   */
+  const [biometricStep, setBiometricStep] = useState<'asking' | 'failed' | 'passphrase'>(
+    'asking',
+  );
+  const biometricPrompted = useRef(false);
+  useEffect(() => {
+    if (stage !== 'unlock') {
+      biometricPrompted.current = false;
+      return;
+    }
+    if (!hasVault || !biometricEnabled || stayUnlocked || biometricPrompted.current) return;
+    biometricPrompted.current = true;
+    void unlockWithBiometrics().then((opened) => {
+      // Opening the vault moves to the gallery; only a miss needs the fallback.
+      if (opened) return;
+      setBiometricStep((current) => (current === 'asking' ? 'failed' : current));
+    });
+  }, [biometricEnabled, hasVault, stage, stayUnlocked, unlockWithBiometrics]);
+
+  const biometricIsFace = biometric.label === 'face unlock';
+  /** The phone is showing its own prompt: no buttons, no passphrase field. */
+  const askingBiometrics =
+    hasVault && biometricEnabled && !stayUnlocked && biometricStep === 'asking';
+  /** Biometrics were set up but did not open the vault; typing takes over. */
+  const biometricFallback =
+    hasVault && biometricEnabled && !stayUnlocked && biometricStep !== 'asking';
+
+  const askBiometrics = async (): Promise<void> => {
+    setLocalError(null);
+    setBiometricStep('asking');
+    const opened = await unlockWithBiometrics();
+    if (opened) return;
+    setBiometricStep((current) => (current === 'asking' ? 'failed' : current));
+  };
+
+  const unlockSubtitle = !hasVault
+    ? 'Choose a passphrase. It locks your library on this phone and keeps every upload private.'
+    : askingBiometrics
+      ? biometricIsFace
+        ? 'Look at your phone to open your library.'
+        : 'Touch the sensor to open your library.'
+      : biometricFallback && biometricStep === 'failed'
+        ? biometricIsFace
+          ? "Face unlock didn't work. Enter your passphrase instead."
+          : "Fingerprint didn't work. Enter your passphrase instead."
+        : 'Enter your passphrase to open your library.';
 
   // Open the Telegram socket while the number is being typed, so tapping
   // "Send login code" does not wait for a cold connection.
@@ -130,9 +187,14 @@ export function Onboarding(): React.JSX.Element {
       >
         <View style={styles.topBar}>
           <View style={styles.brand}>
-            <View style={styles.brandBadge}>
-              <Feather name="folder" size={16} color={palette.accentInk} />
-            </View>
+            <Image
+              source={
+                mode === 'dark'
+                  ? require('../../assets/icon-dark.png')
+                  : require('../../assets/icon.png')
+              }
+              style={styles.brandLogo}
+            />
             <Text style={styles.brandName}>PicPocket</Text>
           </View>
           <IconButton
@@ -157,88 +219,95 @@ export function Onboarding(): React.JSX.Element {
 
           {stage === 'unlock' ? (
             <View>
-              <StepBars step={hasVault ? 1 : 2} />
+              {hasVault ? null : <StepBars step={2} />}
               <View style={styles.iconBadge}>
                 <Feather name="lock" size={22} color={palette.accent} />
               </View>
               <Text style={styles.title}>
-                {hasVault ? 'Welcome back' : 'Create your vault key'}
+                {hasVault ? 'Welcome back' : 'Protect your library'}
               </Text>
-              <Text style={styles.subtitle}>
-                {hasVault
-                  ? 'Enter your vault passphrase to unlock this phone and your sealed Telegram session.'
-                  : 'Telegram is connected. Pick a passphrase that seals this session on the phone and encrypts every upload.'}
-              </Text>
+              <Text style={styles.subtitle}>{unlockSubtitle}</Text>
 
               {info ? <Notice tone="info">{info}</Notice> : null}
               {shownError ? <Notice tone="error">{shownError}</Notice> : null}
 
-              <View style={styles.form}>
-                <Label>Vault passphrase</Label>
-                {secretField(
-                  passphrase,
-                  setPassphrase,
-                  hasVault ? 'Your passphrase' : 'At least 8 characters',
-                )}
-                <Button
-                  label={
-                    busy
-                      ? 'Deriving key…'
-                      : hasVault
-                        ? 'Unlock vault'
-                        : 'Create vault & continue'
-                  }
-                  icon={
-                    busy ? undefined : (
-                      <Feather
-                        name={hasVault ? 'key' : 'shield'}
-                        size={17}
-                        color={palette.accentInk}
-                      />
-                    )
-                  }
-                  busy={busy}
-                  disabled={passphrase.length < 8}
-                  onPress={() =>
-                    void run(async () => {
-                      await unlockVault(passphrase, hasVault ? 'unlock' : 'create');
-                    })
-                  }
-                />
-                {busy && keyProgress !== null ? (
-                  <ProgressBar
-                    fraction={keyProgress}
-                    label={`Deriving the key on this phone… ${Math.round(keyProgress * 100)}%`}
-                  />
-                ) : null}
-
-                {hasVault ? (
+              {askingBiometrics ? (
+                <View style={styles.biometricWait}>
+                  <ActivityIndicator color={palette.accent} />
                   <Pressable
                     accessibilityRole="button"
                     onPress={() => {
-                      setLocalError(null);
-                      setResetOpen(true);
+                      cancelUnlock();
+                      setBiometricStep('passphrase');
                     }}
                     style={styles.forgot}
                   >
-                    <Text style={styles.forgotText}>
-                      Forgot passphrase? Use your 24-word recovery key
-                    </Text>
+                    <Text style={styles.forgotText}>Use passphrase instead</Text>
                   </Pressable>
-                ) : (
-                  <Hint>
-                    You can also paste your 24-word recovery key instead of the passphrase.
-                  </Hint>
-                )}
-              </View>
+                </View>
+              ) : (
+                <View style={styles.form}>
+                  <Label>Passphrase</Label>
+                  <UnlockField
+                    hasVault={hasVault}
+                    busy={busy}
+                    onUnlock={(value) =>
+                      void run(async () => {
+                        await unlockVault(value, hasVault ? 'unlock' : 'create');
+                      })
+                    }
+                  />
+                  {busy && keyProgress !== null ? (
+                    <ProgressBar
+                      fraction={keyProgress}
+                      label={hasVault ? 'Unlocking your library…' : 'Creating your library…'}
+                    />
+                  ) : null}
+
+                  {biometricFallback ? (
+                    <Button
+                      label={biometricIsFace ? 'Try face unlock again' : 'Try fingerprint again'}
+                      variant="ghost"
+                      small
+                      icon={
+                        <Feather
+                          name={biometricIsFace ? 'smile' : 'unlock'}
+                          size={15}
+                          color={palette.muted}
+                        />
+                      }
+                      onPress={() => void askBiometrics()}
+                    />
+                  ) : null}
+
+                  {hasVault ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setLocalError(null);
+                        setResetOpen(true);
+                      }}
+                      style={styles.forgot}
+                    >
+                      <Text style={styles.forgotText}>
+                        Forgot passphrase? Use your 24-word recovery key
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Hint>
+                      You can also paste your 24-word recovery key instead of the passphrase.
+                    </Hint>
+                  )}
+                </View>
+              )}
 
               <View style={styles.footCard}>
                 <Text style={styles.footTitle}>
-                  <Feather name="shield" size={13} color={palette.ink} /> Derivation happens on this
-                  device
+                  <Feather name="shield" size={13} color={palette.ink} /> Private on this phone
                 </Text>
                 <Text style={styles.footText}>
-                  PBKDF2-SHA-256 · 600,000 iterations · AES-256-GCM. The key never leaves the phone.
+                  Your photos are locked before they leave this phone. Only your passphrase can
+                  open them.
                 </Text>
               </View>
             </View>
@@ -486,6 +555,74 @@ export function Onboarding(): React.JSX.Element {
   );
 }
 
+/**
+ * The passphrase field keeps its own state on purpose: typing used to re-render
+ * the whole onboarding screen, so the Unlock button only turned on about a
+ * second after the eighth character. Now a keystroke re-renders this one row.
+ */
+const UnlockField = memo(function UnlockField({
+  hasVault,
+  busy,
+  onUnlock,
+}: {
+  hasVault: boolean;
+  busy: boolean;
+  onUnlock: (passphrase: string) => void;
+}): React.JSX.Element {
+  const [passphrase, setPassphrase] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
+  const { palette } = useTheme();
+  const styles = useStyles(createStyles);
+
+  return (
+    <View style={styles.unlockField}>
+      <View style={styles.secretRow}>
+        <TextInput
+          style={[styles.input, styles.secretInput]}
+          value={passphrase}
+          onChangeText={setPassphrase}
+          secureTextEntry={!showSecret}
+          placeholder={hasVault ? 'Your passphrase' : 'At least 8 characters'}
+          placeholderTextColor={palette.muted}
+          autoCapitalize="none"
+          autoCorrect={false}
+          returnKeyType="go"
+          onSubmitEditing={() => {
+            if (passphrase.length >= 8 && !busy) onUnlock(passphrase);
+          }}
+        />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={showSecret ? 'Hide text' : 'Show text'}
+          onPress={() => setShowSecret((current) => !current)}
+          style={styles.secretToggle}
+        >
+          <Feather name={showSecret ? 'eye-off' : 'eye'} size={17} color={palette.muted} />
+        </Pressable>
+      </View>
+      <Button
+        label={
+          busy
+            ? hasVault
+              ? 'Unlocking…'
+              : 'Creating…'
+            : hasVault
+              ? 'Unlock'
+              : 'Create library'
+        }
+        icon={
+          busy ? undefined : (
+            <Feather name={hasVault ? 'key' : 'shield'} size={17} color={palette.accentInk} />
+          )
+        }
+        busy={busy}
+        disabled={passphrase.length < 8}
+        onPress={() => onUnlock(passphrase)}
+      />
+    </View>
+  );
+});
+
 const createStyles = (colors: Palette) =>
   StyleSheet.create({
     safe: { flex: 1, backgroundColor: colors.bg },
@@ -498,13 +635,10 @@ const createStyles = (colors: Palette) =>
       paddingVertical: space(3),
     },
     brand: { flexDirection: 'row', alignItems: 'center', gap: space(2) },
-    brandBadge: {
+    brandLogo: {
       width: 32,
       height: 32,
       borderRadius: radius.sm,
-      alignItems: 'center',
-      justifyContent: 'center',
-      backgroundColor: colors.accent,
     },
     brandName: { fontSize: 14, fontWeight: '600', color: colors.ink },
     content: {
@@ -539,6 +673,7 @@ const createStyles = (colors: Palette) =>
       minHeight: 48,
     },
     codeInput: { fontSize: 18, textAlign: 'center', letterSpacing: 8 },
+    unlockField: { gap: 12 },
     secretRow: { flexDirection: 'row', alignItems: 'center' },
     secretInput: { flex: 1, paddingRight: space(10) },
     secretToggle: {
@@ -579,6 +714,13 @@ const createStyles = (colors: Palette) =>
       textAlign: 'center',
       marginTop: space(6),
     },
+    biometricWait: {
+      alignItems: 'center',
+      gap: space(3),
+      marginTop: space(10),
+      paddingVertical: space(4),
+    },
+
     forgot: { paddingVertical: space(2), alignItems: 'center' },
     forgotText: { fontSize: 12, fontWeight: '600', color: colors.accent },
   });

@@ -11,6 +11,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { useColorScheme } from 'react-native';
 import { getSetting, setSetting } from './lib/db';
 
 export type ThemeMode = 'light' | 'dark';
@@ -78,23 +79,23 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 const THEME_KEY = 'themeMode';
 
 export function ThemeProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  const [mode, setMode] = useState<ThemeMode>('light');
+  const systemScheme = useColorScheme();
+  const [override, setOverride] = useState<ThemeMode | null>(null);
+  const mode: ThemeMode = override ?? (systemScheme === 'dark' ? 'dark' : 'light');
 
   useEffect(() => {
     void getSetting(THEME_KEY)
       .then((value) => {
-        if (value === 'dark' || value === 'light') setMode(value);
+        if (value === 'dark' || value === 'light') setOverride(value);
       })
       .catch(() => undefined);
   }, []);
 
   const toggle = useCallback((): void => {
-    setMode((current) => {
-      const next: ThemeMode = current === 'dark' ? 'light' : 'dark';
-      void setSetting(THEME_KEY, next).catch(() => undefined);
-      return next;
-    });
-  }, []);
+    const next: ThemeMode = mode === 'dark' ? 'light' : 'dark';
+    setOverride(next);
+    void setSetting(THEME_KEY, next).catch(() => undefined);
+  }, [mode]);
 
   const value = useMemo<ThemeContextValue>(
     () => ({ mode, palette: palettes[mode], toggle }),
@@ -110,8 +111,24 @@ export function useTheme(): ThemeContextValue {
   return context;
 }
 
-/** Rebuilds a `StyleSheet` whenever the palette changes. */
+/**
+ * Rebuilds a `StyleSheet` whenever the palette changes.
+ *
+ * The result is cached per palette and factory, so a grid of fifty tiles
+ * shares one stylesheet instead of building fifty identical ones on mount.
+ */
+const styleCache = new WeakMap<Palette, Map<unknown, unknown>>();
+
 export function useStyles<T>(factory: (palette: Palette) => T): T {
   const { palette } = useTheme();
-  return useMemo(() => factory(palette), [factory, palette]);
+  let byFactory = styleCache.get(palette);
+  if (!byFactory) {
+    byFactory = new Map();
+    styleCache.set(palette, byFactory);
+  }
+  const cached = byFactory.get(factory) as T | undefined;
+  if (cached !== undefined) return cached;
+  const styles = factory(palette);
+  byFactory.set(factory, styles);
+  return styles;
 }

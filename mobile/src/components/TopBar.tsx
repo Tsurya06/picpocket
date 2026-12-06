@@ -6,7 +6,7 @@
  * The drawer holds the account, the vault switcher and Settings. Hidden on the
  * WhatsApp tab, where a simple brand row is shown instead.
  */
-import { useEffect, useRef, useState, type JSX } from 'react';
+import { useEffect, useState, type JSX } from 'react';
 import {
   Animated,
   Modal,
@@ -27,6 +27,7 @@ export interface TopBarProps {
   readonly onQueryChange: (value: string) => void;
   readonly accountName: string;
   readonly syncing: boolean;
+  readonly offline?: boolean;
   readonly vaultLabel: string;
   readonly onOpenChannels: () => void;
   readonly onOpenSettings: () => void;
@@ -40,6 +41,7 @@ export function TopBar({
   onQueryChange,
   accountName,
   syncing,
+  offline = false,
   vaultLabel,
   onOpenChannels,
   onOpenSettings,
@@ -51,7 +53,7 @@ export function TopBar({
   const [menuOpen, setMenuOpen] = useState(false);
 
   const drawerWidth = Math.min(330, Math.round(width * 0.86));
-  const slide = useRef(new Animated.Value(-1)).current;
+  const [slide] = useState(() => new Animated.Value(-1));
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -115,7 +117,6 @@ export function TopBar({
           style={({ pressed }) => [styles.menuButton, pressed && { opacity: 0.7 }]}
         >
           <Feather name="menu" size={20} color={palette.ink} />
-          {syncing ? <View style={styles.syncDot} /> : null}
         </Pressable>
       </View>
 
@@ -168,11 +169,21 @@ export function TopBar({
                   <View
                     style={[
                       styles.statusDot,
-                      { backgroundColor: syncing ? palette.accent : palette.success },
+                      {
+                        backgroundColor: offline
+                          ? palette.muted
+                          : syncing
+                            ? palette.accent
+                            : palette.success,
+                      },
                     ]}
                   />
                   <Text style={styles.accountMeta} numberOfLines={1}>
-                    {syncing ? 'Syncing changes…' : 'Telegram connected'}
+                    {offline
+                      ? 'Offline · saved photos'
+                      : syncing
+                        ? 'Syncing changes…'
+                        : 'Telegram connected'}
                   </Text>
                 </View>
               </View>
@@ -276,15 +287,6 @@ const createStyles = (colors: Palette) =>
       backgroundColor: colors.elevated,
       alignItems: 'center',
       justifyContent: 'center',
-    },
-    syncDot: {
-      position: 'absolute',
-      top: 7,
-      right: 7,
-      width: 8,
-      height: 8,
-      borderRadius: 4,
-      backgroundColor: colors.accent,
     },
 
     overlay: { flex: 1, flexDirection: 'row', backgroundColor: 'rgba(0,0,0,0.5)' },

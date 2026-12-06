@@ -1,11 +1,13 @@
-import { type JSX, type ReactNode } from 'react';
+import { useState, type JSX, type ReactNode } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Pressable,
   StyleSheet,
   Text,
   View,
   type StyleProp,
+  type ViewProps,
   type ViewStyle,
 } from 'react-native';
 import { radius, space, useStyles, useTheme, type Palette } from './theme';
@@ -13,12 +15,17 @@ import { radius, space, useStyles, useTheme, type Palette } from './theme';
 export function Screen({
   children,
   style,
+  ...rest
 }: {
   children: ReactNode;
   style?: StyleProp<ViewStyle>;
-}): JSX.Element {
+} & ViewProps): JSX.Element {
   const styles = useStyles(createStyles);
-  return <View style={[styles.screen, style]}>{children}</View>;
+  return (
+    <View style={[styles.screen, style]} {...rest}>
+      {children}
+    </View>
+  );
 }
 
 export function Card({
@@ -43,6 +50,29 @@ export function Card({
   );
 }
 
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
+
+/**
+ * A small spring on press. It runs on the UI thread (`useNativeDriver`), so a
+ * tap feels physical without adding work to the JS thread.
+ */
+function useJelly(): {
+  scale: Animated.Value;
+  onPressIn: () => void;
+  onPressOut: () => void;
+} {
+  const [scale] = useState(() => new Animated.Value(1));
+  const to = (value: number): void => {
+    Animated.spring(scale, {
+      toValue: value,
+      useNativeDriver: true,
+      speed: 32,
+      bounciness: 8,
+    }).start();
+  };
+  return { scale, onPressIn: () => to(0.95), onPressOut: () => to(1) };
+}
+
 export function Button({
   label,
   onPress,
@@ -62,6 +92,7 @@ export function Button({
 }): JSX.Element {
   const styles = useStyles(createStyles);
   const { palette } = useTheme();
+  const jelly = useJelly();
   const background =
     variant === 'primary'
       ? palette.accent
@@ -79,22 +110,25 @@ export function Button({
           ? palette.muted
           : palette.ink;
   return (
-    <Pressable
+    <AnimatedPressable
       accessibilityRole="button"
       onPress={onPress}
+      onPressIn={jelly.onPressIn}
+      onPressOut={jelly.onPressOut}
       disabled={disabled || busy}
-      style={({ pressed }) => [
+      style={[
         styles.button,
         small && styles.buttonSmall,
-        { backgroundColor: background, opacity: disabled || busy ? 0.5 : pressed ? 0.8 : 1 },
+        { backgroundColor: background, opacity: disabled || busy ? 0.5 : 1 },
         variant === 'secondary' ? styles.buttonOutline : null,
+        { transform: [{ scale: jelly.scale }] },
       ]}
     >
       {busy ? <ActivityIndicator size="small" color={textColor} /> : icon}
       <Text style={[styles.buttonLabel, small && styles.buttonLabelSmall, { color: textColor }]}>
         {label}
       </Text>
-    </Pressable>
+    </AnimatedPressable>
   );
 }
 
@@ -108,15 +142,18 @@ export function IconButton({
   label: string;
 }): JSX.Element {
   const styles = useStyles(createStyles);
+  const jelly = useJelly();
   return (
-    <Pressable
+    <AnimatedPressable
       accessibilityRole="button"
       accessibilityLabel={label}
       onPress={onPress}
-      style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+      onPressIn={jelly.onPressIn}
+      onPressOut={jelly.onPressOut}
+      style={[styles.iconButton, { transform: [{ scale: jelly.scale }] }]}
     >
       {children}
-    </Pressable>
+    </AnimatedPressable>
   );
 }
 

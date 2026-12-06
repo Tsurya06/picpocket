@@ -621,6 +621,7 @@ class TelegramService {
       file: input.bytes,
       fileName: input.fileName,
       fileMime: 'application/octet-stream',
+      partSize: 512,
       progressCallback: (done: number, total: number) => {
         input.onProgress?.(total > 0 ? done / total : 0);
       },
@@ -652,6 +653,7 @@ class TelegramService {
       file: input.bytes,
       fileName: input.fileName,
       fileMime: input.fileMime,
+      partSize: 512,
       progressCallback: (done: number, total: number) => {
         input.onProgress?.(total > 0 ? done / total : 0);
       },
@@ -695,6 +697,7 @@ class TelegramService {
     if (!message?.media) throw new Error('This message has no downloadable file.');
     return withFloodWait(() =>
       client.downloadAsBuffer(message.media as never, {
+        partSize: 512,
         progressCallback: (done: number, total: number) => {
           options.onProgress?.(total > 0 ? done / total : 0);
         },

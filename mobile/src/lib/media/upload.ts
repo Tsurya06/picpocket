@@ -216,10 +216,30 @@ export interface UploadProgress {
   readonly fraction: number;
 }
 
+export interface UploadedItem {
+  readonly messageId: number;
+  readonly name: string;
+  readonly mime: string;
+  readonly kind: 'photo' | 'video' | 'file';
+  readonly size: number;
+  readonly width: number;
+  readonly height: number;
+  readonly duration?: number;
+  readonly takenAt: number;
+  readonly hasThumb: boolean;
+  readonly source: 'vault' | 'direct';
+  /** The local file, usable as its own thumbnail before anything downloads. */
+  readonly localUri: string;
+}
+
 export interface UploadSummary {
   readonly uploaded: number;
   readonly failed: readonly { readonly name: string; readonly reason: string }[];
   readonly cancelled: number;
+  /** Message id per uploaded item, so folder sync can track what it created. */
+  readonly messageIds: readonly number[];
+  /** Enough detail to show the new photo at the top of the grid right away. */
+  readonly uploadedItems: readonly UploadedItem[];
 }
 
 export interface UploadOptions {
@@ -262,6 +282,8 @@ export async function uploadAssets(
   options: UploadOptions,
 ): Promise<UploadSummary> {
   const failed: { name: string; reason: string }[] = [];
+  const messageIds: number[] = [];
+  const uploadedItems: UploadedItem[] = [];
   let uploaded = 0;
   let cancelled = 0;
   const total = assets.length;
@@ -292,9 +314,10 @@ export async function uploadAssets(
         else if (/webp/i.test(mime)) bytes = stripWebpMetadata(bytes);
       }
       report(name, 0.05);
+      const originalSize = bytes.byteLength;
 
       if (!options.encrypt) {
-        await telegramService.uploadDirect({
+        const messageId = await telegramService.uploadDirect({
           channelId,
           bytes,
           fileName: name,
@@ -305,6 +328,21 @@ export async function uploadAssets(
           ...(asset.duration ? { duration: Math.round(asset.duration / 1000) } : {}),
           ...(options.signal ? { signal: options.signal } : {}),
           onProgress: (fraction) => report(name, 0.05 + fraction * 0.95),
+        });
+        messageIds.push(messageId);
+        uploadedItems.push({
+          messageId,
+          name,
+          mime,
+          kind: isVideo ? 'video' : 'photo',
+          size: originalSize,
+          width: asset.width ?? 0,
+          height: asset.height ?? 0,
+          ...(asset.duration ? { duration: Math.round(asset.duration / 1000) } : {}),
+          takenAt: Date.now(),
+          hasThumb: !isVideo,
+          source: 'direct',
+          localUri: uri,
         });
       } else {
         const thumb = isVideo ? null : await makeThumbnail(uri);
@@ -332,12 +370,27 @@ export async function uploadAssets(
           });
         }
 
-        await telegramService.uploadEncrypted({
+        const messageId = await telegramService.uploadEncrypted({
           channelId,
           bytes: vault.encryptBytes(bytes, channelId),
           fileName: `${meta.mid}.bin`,
           caption: vault.encryptMeta(meta, channelId),
           onProgress: (fraction) => report(name, 0.15 + fraction * 0.85),
+        });
+        messageIds.push(messageId);
+        uploadedItems.push({
+          messageId,
+          name,
+          mime,
+          kind: isVideo ? 'video' : 'photo',
+          size: originalSize,
+          width: asset.width ?? 0,
+          height: asset.height ?? 0,
+          ...(meta.duration ? { duration: meta.duration } : {}),
+          takenAt: meta.takenAt,
+          hasThumb: thumb !== null,
+          source: 'vault',
+          localUri: uri,
         });
       }
 
@@ -356,5 +409,5 @@ export async function uploadAssets(
     }
   }
 
-  return { uploaded, failed, cancelled };
+  return { uploaded, failed, cancelled, messageIds, uploadedItems };
 }

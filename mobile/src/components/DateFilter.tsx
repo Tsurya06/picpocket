@@ -2,11 +2,10 @@
  * Gallery date filter: All time / Today / 7 days / 30 days / This year, plus a
  * custom YYYY-MM-DD range. Same presets as the web DateFilter.
  */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
-import { Button, Chip, Hint, Label } from '../ui';
+import { Button, Chip, Label } from '../ui';
 import { radius, space, useStyles, useTheme, type Palette } from '../theme';
 
 export interface DateFilterProps {
@@ -59,15 +58,21 @@ export function DateFilter({ from, to, onChange }: DateFilterProps): React.JSX.E
   const [open, setOpen] = useState(false);
   const [draftFrom, setDraftFrom] = useState(from);
   const [draftTo, setDraftTo] = useState(to);
+  const [prevOpen, setPrevOpen] = useState(open);
 
-  useEffect(() => {
+  if (prevOpen !== open) {
+    setPrevOpen(open);
     if (open) {
       setDraftFrom(from);
       setDraftTo(to);
     }
-  }, [from, open, to]);
+  }
 
   const active = Boolean(from || to);
+  const currentPreset = PRESETS.find((preset) => {
+    const range = rangeFor(preset.value);
+    return range.from === from && range.to === to;
+  })?.value;
   const label =
     from && to
       ? from === to
@@ -126,7 +131,7 @@ export function DateFilter({ from, to, onChange }: DateFilterProps): React.JSX.E
                 <Chip
                   key={preset.value}
                   label={preset.label}
-                  active={false}
+                  active={currentPreset === preset.value}
                   onPress={() => apply(preset.value)}
                 />
               ))}
@@ -160,10 +165,7 @@ export function DateFilter({ from, to, onChange }: DateFilterProps): React.JSX.E
                 />
               </View>
             </View>
-            <Hint>Leave both fields empty to show every date.</Hint>
-
             <View style={styles.actions}>
-              <Button label="Cancel" variant="ghost" small onPress={() => setOpen(false)} />
               <Button
                 label="Apply"
                 small
@@ -192,7 +194,7 @@ const createStyles = (colors: Palette) =>
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: colors.border,
       backgroundColor: colors.elevated,
-      maxWidth: 210,
+      maxWidth: 150,
     },
     triggerActive: { borderColor: colors.accent, backgroundColor: colors.accentSoft },
     triggerText: { fontSize: 12, fontWeight: '500', color: colors.muted, flexShrink: 1 },
@@ -217,7 +219,7 @@ const createStyles = (colors: Palette) =>
     sheetTitle: { fontSize: 15, fontWeight: '600', color: colors.ink },
     clear: { flexDirection: 'row', alignItems: 'center', gap: space(1) },
     clearText: { fontSize: 11, fontWeight: '500', color: colors.muted },
-    presets: { flexDirection: 'row', flexWrap: 'wrap', gap: space(2) },
+    presets: { flexDirection: 'row', flexWrap: 'wrap', gap: space(2), rowGap: space(2) },
     rangeRow: { flexDirection: 'row', gap: space(3) },
     rangeField: { flex: 1 },
     input: {

@@ -20,6 +20,10 @@ function Gate(): React.JSX.Element {
       </>
     );
   }
+  /*
+   * The gallery mounts as soon as the vault is open. It paints the saved
+   * channels and cached timeline immediately; Telegram connects behind it.
+   */
   return (
     <>
       <StatusBar style={barStyle} />

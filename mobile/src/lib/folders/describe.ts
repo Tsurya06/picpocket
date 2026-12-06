@@ -27,6 +27,9 @@ export function describeFolderSyncResult(result: FolderSyncResult): string {
   const parts: string[] = [];
   if (result.uploaded > 0) parts.push(`${result.uploaded} uploaded (${formatBytes(result.bytes)})`);
   if (result.skipped > 0) parts.push(`${result.skipped} already uploaded`);
+  if (result.removed > 0) {
+    parts.push(`${result.removed} deleted from the vault — forget the folder to upload again`);
+  }
   if (result.failed > 0) {
     parts.push(`${result.failed} failed${result.failedName ? ` (${result.failedName})` : ''}`);
   }

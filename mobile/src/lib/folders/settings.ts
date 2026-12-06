@@ -1,12 +1,12 @@
 import { getJsonSetting, setJsonSetting } from '../db';
 import { normalizeSyncTime, DEFAULT_SYNC_TIME } from '../schedule';
 import type { FolderSchedule } from './schedule';
-import type { FolderSyncSettings } from './types';
+import type { FolderRef, FolderSyncSettings } from './types';
 
 export const FOLDER_SYNC_KEY = 'folderSync';
 
 export const DEFAULT_FOLDER_SYNC_SETTINGS: FolderSyncSettings = {
-  folder: null,
+  folders: [],
   autoSync: false,
   schedule: 'daily',
   weekday: 0,
@@ -28,12 +28,23 @@ export async function loadFolderSyncSettings(): Promise<FolderSyncSettings> {
   } catch {
     saved = null;
   }
-  const folder =
-    saved?.folder && typeof saved.folder.uri === 'string' && typeof saved.folder.name === 'string'
-      ? { uri: saved.folder.uri, name: saved.folder.name }
-      : null;
+  // Older builds stored a single `folder`; it becomes the first entry.
+  const legacy = (saved as { folder?: unknown } | null)?.folder;
+  const both = [
+    ...(Array.isArray(saved?.folders) ? saved.folders : []),
+    ...(legacy && typeof legacy === 'object' ? [legacy] : []),
+  ];
+  const folders: FolderRef[] = [];
+  for (const entry of both as { uri?: unknown; name?: unknown }[]) {
+    if (typeof entry?.uri !== 'string' || entry.uri.length === 0) continue;
+    if (folders.some((known) => known.uri === entry.uri)) continue;
+    folders.push({
+      uri: entry.uri,
+      name: typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : 'Folder',
+    });
+  }
   return {
-    folder,
+    folders,
     autoSync: saved?.autoSync === true,
     schedule: normalizeSchedule(saved?.schedule),
     weekday:

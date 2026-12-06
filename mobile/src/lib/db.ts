@@ -18,6 +18,8 @@ export interface FolderFileRow {
   readonly modifiedAt: number;
   readonly messageId?: number;
   readonly uploadedAt: number;
+  /** Set when the upload was deleted, so it is not silently uploaded again. */
+  readonly deletedAt?: number;
 }
 
 export interface BackupRow {
@@ -81,6 +83,12 @@ const open = async (): Promise<SQLite.SQLiteDatabase> => {
         updatedAt INTEGER NOT NULL
       );
     `);
+    // Older builds have no tombstone column; adding it once is enough.
+    try {
+      await db.execAsync('ALTER TABLE folder_files ADD COLUMN deletedAt INTEGER');
+    } catch {
+      // Already present.
+    }
     return db;
   })();
   return dbPromise;
@@ -252,6 +260,7 @@ export async function listFolderFiles(
     modifiedAt: number;
     messageId: number | null;
     uploadedAt: number;
+    deletedAt: number | null;
   }>('SELECT * FROM folder_files WHERE folderUri = ? AND channelId = ?', folderUri, channelId);
   return rows.map((row) => ({
     path: row.path,
@@ -261,6 +270,7 @@ export async function listFolderFiles(
     modifiedAt: row.modifiedAt,
     ...(row.messageId !== null ? { messageId: row.messageId } : {}),
     uploadedAt: row.uploadedAt,
+    ...(row.deletedAt !== null ? { deletedAt: row.deletedAt } : {}),
   }));
 }
 
@@ -277,7 +287,7 @@ export async function putFolderFile(
      ON CONFLICT(folderUri, channelId, path) DO UPDATE SET
        signature = excluded.signature, kind = excluded.kind, size = excluded.size,
        modifiedAt = excluded.modifiedAt, messageId = excluded.messageId,
-       uploadedAt = excluded.uploadedAt`,
+       uploadedAt = excluded.uploadedAt, deletedAt = NULL`,
     folderUri,
     channelId,
     row.path,
@@ -294,6 +304,29 @@ export async function putFolderFile(
 export async function clearFolderFiles(folderUri: string): Promise<void> {
   const db = await open();
   await db.runAsync('DELETE FROM folder_files WHERE folderUri = ?', folderUri);
+}
+
+/**
+ * Marks index rows whose uploads were deleted from the channel.
+ *
+ * The row stays (so the same file is not uploaded again behind the user's
+ * back) but it no longer claims to be in the channel. Forgetting the folder is
+ * the explicit way to upload everything again.
+ */
+export async function markFolderFilesDeletedByMessageIds(
+  channelId: string,
+  messageIds: readonly number[],
+): Promise<void> {
+  if (messageIds.length === 0) return;
+  const db = await open();
+  const placeholders = messageIds.map(() => '?').join(', ');
+  await db.runAsync(
+    `UPDATE folder_files SET deletedAt = ?
+     WHERE channelId = ? AND messageId IN (${placeholders})`,
+    Date.now(),
+    channelId,
+    ...messageIds,
+  );
 }
 
 export async function getBackupRow(channelId: string): Promise<BackupRow | null> {

@@ -2,7 +2,7 @@
  * The 24 words that encode the vault key, shown once before the vault exists.
  * Same copy and consent step as the web's VaultRecoverySetupModal.
  */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -37,20 +37,22 @@ export function VaultRecoverySetupModal({
   const styles = useStyles(createStyles);
   const { palette } = useTheme();
   const [consent, setConsent] = useState(false);
+  const [prevVisible, setPrevVisible] = useState(visible);
 
-  useEffect(() => {
+  if (prevVisible !== visible) {
+    setPrevVisible(visible);
     if (visible) setConsent(false);
-  }, [visible]);
+  }
 
   const share = async (): Promise<void> => {
     try {
       await Share.share({
-        title: 'PicPocket vault recovery key',
+        title: 'PicPocket recovery key',
         message: [
-          'PicPocket vault recovery key',
+          'PicPocket recovery key',
           '',
-          'Keep this private. These 24 words are the vault key itself.',
-          'If you lose this key and forget your passphrase, the vault cannot be opened.',
+          'Keep this private. These 24 words reopen your PicPocket library.',
+          'If you lose them and forget your passphrase, your locked photos cannot be opened.',
           '',
           words,
         ].join('\n'),
@@ -64,7 +66,7 @@ export function VaultRecoverySetupModal({
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onCancel}>
       <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
         <View style={styles.topBar}>
-          <Text style={styles.title}>Save your vault recovery key</Text>
+          <Text style={styles.title}>Save your recovery key</Text>
           <Pressable accessibilityLabel="Cancel vault setup" onPress={onCancel} style={styles.close}>
             <Feather name="x" size={20} color={palette.muted} />
           </Pressable>
@@ -74,12 +76,13 @@ export function VaultRecoverySetupModal({
           <View style={styles.warning}>
             <Feather name="alert-triangle" size={18} color="#b45309" style={styles.warningIcon} />
             <Text style={styles.warningText}>
-              These 24 words encode the vault key itself — not a password. Anyone with them can open
-              the vault. Do not store them in Telegram or a shared password manager.
+              These 24 words reopen your library without your passphrase. Anyone who has them can
+              open your photos, so keep them somewhere safe — not in Telegram or a shared password
+              manager.
             </Text>
           </View>
 
-          <Text style={styles.label}>24-word recovery key</Text>
+          <Text style={styles.label}>24 recovery words</Text>
           <View style={styles.wordsBox}>
             <Text selectable style={styles.words}>
               {words}
@@ -103,23 +106,22 @@ export function VaultRecoverySetupModal({
               {consent ? <Feather name="check" size={13} color={palette.accentInk} /> : null}
             </View>
             <Text style={styles.consentText}>
-              I understand that if I lose this key and forget my passphrase, I cannot enter this
-              vault.
+              I understand that if I lose these words and forget my passphrase, I cannot open this
+              library.
             </Text>
           </Pressable>
 
           {error ? <Notice tone="error">{error}</Notice> : null}
 
           <Button
-            label={busy ? 'Finishing setup…' : 'I saved this key — finish setup'}
+            label={busy ? 'Finishing setup…' : 'I saved these words — finish setup'}
             icon={<Feather name="key" size={16} color={palette.accentInk} />}
             busy={busy}
             disabled={!consent}
             onPress={onConfirm}
           />
           <Text style={styles.footNote}>
-            Closing this sheet cancels vault creation. You can create the vault again with your
-            passphrase.
+            Closing this cancels setup. You can start again and choose a new passphrase.
           </Text>
         </ScrollView>
       </SafeAreaView>

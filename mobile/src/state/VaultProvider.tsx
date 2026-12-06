@@ -8,6 +8,8 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import * as Haptics from 'expo-haptics';
+import { AppState } from 'react-native';
 import {
   getJsonSetting,
   getSetting,
@@ -31,6 +33,19 @@ import {
   type TelegramCredentials,
 } from '../lib/telegram/service';
 import { appCredentials } from '../lib/telegram/appCredentials';
+import {
+  biometricInfo,
+  clearBackgroundPassphrase,
+  clearBiometricPassphrase,
+  clearStayUnlockedRecord,
+  readBackgroundPassphrase,
+  readQuickUnlockRecord,
+  readStayUnlockedRecord,
+  saveBackgroundPassphrase,
+  saveQuickUnlockRecord,
+  saveStayUnlockedRecord,
+  type BiometricInfo,
+} from '../lib/crypto/quickUnlock';
 import { resolveSelection, settingsForSelection } from '../lib/telegram/librarySync';
 import {
   normalizeMediaSelection,
@@ -41,6 +56,9 @@ import { DEFAULT_SYNC_TIME, normalizeSyncTime } from '../lib/schedule';
 import { setWhatsAppBackgroundSyncEnabled } from '../lib/whatsapp/background';
 
 export type Stage = 'loading' | 'unlock' | 'login' | 'ready';
+
+/** What a saved Telegram session did when the app tried to restore it. */
+type ConnectionResult = 'online' | 'offline' | 'expired';
 
 interface VaultProfile {
   readonly saltB64: string;
@@ -73,7 +91,23 @@ interface VaultContextValue {
   /** Words shown once, right after a vault is created. */
   readonly recoverySetup: { readonly words: string; readonly recovery: VaultRecovery } | null;
   readonly encryptUploads: boolean;
+  /** Whether this phone can do fingerprint/face unlock at all. */
+  readonly biometric: BiometricInfo;
+  /** Fingerprint unlock is set up (the key is behind the device lock). */
+  readonly biometricEnabled: boolean;
+  /** Opens without asking, and the background backup keeps working. */
+  readonly stayUnlocked: boolean;
+  setBiometricEnabled: (value: boolean) => Promise<void>;
+  setStayUnlocked: (value: boolean) => Promise<void>;
+  /** Reads the keystore key behind the device prompt. False if cancelled. */
+  unlockWithBiometrics: () => Promise<boolean>;
+  /** Stops an in-flight biometric unlock so the passphrase form can take over. */
+  cancelUnlock: () => void;
   readonly account: TelegramAccount | null;
+  /** Telegram could not be reached; the cached library is still usable. */
+  readonly offline: boolean;
+  /** Retries the saved Telegram session after an offline open. */
+  retryConnection: () => Promise<void>;
   readonly channels: readonly ChannelSummary[];
   /** Every chat in the gallery, in the order the user picked them. */
   readonly selectedChannels: readonly ChannelChoice[];
@@ -119,6 +153,18 @@ const cipherErrorMessage = (error: unknown): string => {
   return 'Something went wrong. Please try again.';
 };
 
+/** A Telegram reply that means the login is dead, not that the network is down. */
+const isExpiredSession = (failure: unknown): boolean =>
+  /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|not authorized|invalid session/i.test(
+    cipherErrorMessage(failure),
+  );
+
+const successHaptic = (): void => {
+  // One short tap. NotificationFeedbackType.Success is a two-pulse pattern on
+  // Android, which felt like a second buzz right after the fingerprint prompt.
+  void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+};
+
 /** One bad stored value must never throw away the saved Telegram credentials. */
 const readOr = async <T,>(read: () => Promise<T>, fallback: T): Promise<T> => {
   try {
@@ -141,7 +187,27 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     readonly recovery: VaultRecovery;
   } | null>(null);
   const [encryptUploads, setEncryptUploadsState] = useState(true);
+  const [biometric, setBiometric] = useState<BiometricInfo>({
+    available: false,
+    label: 'fingerprint',
+  });
+  const [biometricEnabled, setBiometricEnabledState] = useState(false);
+  const [stayUnlocked, setStayUnlockedState] = useState(false);
+  const stayUnlockedRef = useRef(false);
+  useEffect(() => {
+    stayUnlockedRef.current = stayUnlocked;
+  }, [stayUnlocked]);
+  /** A biometric attempt failed: rewrite the keystore item after a typed unlock. */
+  const biometricRepairRef = useRef(false);
+  /** Bumped by `cancelUnlock`, so an old attempt stops before it changes anything. */
+  const unlockAttemptRef = useRef(0);
   const [account, setAccount] = useState<TelegramAccount | null>(null);
+  const [offline, setOffline] = useState(false);
+  /** One session restore at a time, shared by unlock and the offline retries. */
+  const sessionConnectRef = useRef<Promise<ConnectionResult> | null>(null);
+  /** True when `boot()` opened directly to `ready` via Stay Unlocked. */
+  const needsBootConnectRef = useRef(false);
+  const silentUnlockTried = useRef(false);
   const [channels, setChannels] = useState<readonly ChannelSummary[]>([]);
   const [selectedChannels, setSelectedChannels] = useState<ChannelChoice[]>([]);
   /** The primary channel: uploads and the WhatsApp backup go here. */
@@ -215,11 +281,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         await persistChannels(valid, resolved.updatedAt);
         return;
       }
-      // A chat the account can post to is the best first library.
-      const fallback =
-        list.find((entry) => entry.isCreator) ??
-        list.find((entry) => entry.isAdmin) ??
-        list[0];
+      // Only auto-select a channel the user owns; otherwise leave it empty.
+      const fallback = list.find((entry) => entry.isCreator);
       if (!fallback) {
         setSelectedChannels([]);
         return;
@@ -233,9 +296,21 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   );
 
   const boot = useCallback(async (): Promise<void> => {
-    const credentials = await readCredentials();
     const profile = await readOr(() => getJsonSetting<VaultProfile>('vaultProfile'), null);
     setHasVault(profile !== null);
+    // The gallery and picker paint the last saved selection before Telegram is
+    // up; `loadChannels` replaces this with the full chat list when it connects.
+    const savedChannels = await readSavedChannels();
+    setSelectedChannels(savedChannels);
+    setChannels(
+      savedChannels.map((choice) => ({
+        id: choice.id,
+        title: choice.title,
+        kind: 'channel' as const,
+        isCreator: false,
+        isAdmin: false,
+      })),
+    );
     setHasRecovery(Boolean(profile?.recovery));
     setEncryptUploadsState(
       (await readOr(() => getSetting('encryptUploads'), '1')) !== '0',
@@ -256,52 +331,149 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     const sync = await readOr(() => getSetting('lastSyncAt'), null);
     setLastSyncAt(sync ? Number(sync) : null);
     setFolder(await readOr(() => getJsonSetting<FolderChoice>('folder'), null));
+    setBiometric(await biometricInfo());
+    const stayUnlockedSaved = (await readOr(() => getSetting('stayUnlocked'), '0')) === '1';
+    setStayUnlockedState(stayUnlockedSaved);
+    setBiometricEnabledState(
+      (await readOr(() => getSetting('biometricUnlock'), '0')) === '1',
+    );
 
     // Web order: a brand new user signs in to Telegram first and only then
     // picks the passphrase that seals that session. A vault left over from an
     // unfinished setup has nothing to unlock yet, so it also starts at login;
     // the passphrase is asked for once Telegram is connected.
     const session = await readOr(() => getSetting('session'), null);
-    setStage(profile && session ? 'unlock' : 'login');
-  }, []);
+    if (!profile || !session) {
+      setStage('login');
+      return;
+    }
+
+    if (stayUnlockedSaved && (await readOr(() => getSetting('lockedByUser'), '0')) !== '1') {
+      const stayRecord = await readStayUnlockedRecord();
+      if (stayRecord && vault.restoreQuickUnlock(stayRecord, profile.verifierB64)) {
+        silentUnlockTried.current = true;
+        needsBootConnectRef.current = true;
+        setStage('ready');
+        return;
+      }
+    }
+
+    setStage('unlock');
+  }, [readSavedChannels]);
 
   useEffect(() => {
-    void boot().catch(async (failure: unknown) => {
-      setError(cipherErrorMessage(failure));
-      // Nothing to ask the user for: signing in to Telegram is the next step even
-      // when a stored setting could not be read. A real vault is asked for after
-      // the session is back.
-      setStage('login');
-    });
+    void Promise.resolve()
+      .then(() => boot())
+      .catch(async (failure: unknown) => {
+        setError(cipherErrorMessage(failure));
+        // Nothing to ask the user for: signing in to Telegram is the next step even
+        // when a stored setting could not be read. A real vault is asked for after
+        // the session is back.
+        setStage('login');
+      });
   }, [boot]);
 
   const connectStoredSession = useCallback(
-    async (credentials: TelegramCredentials): Promise<boolean> => {
-      const sealed = await getSetting('session');
-      if (!sealed) return false;
-      let me: TelegramAccount;
+    async (credentials: TelegramCredentials): Promise<ConnectionResult> => {
+      const running = sessionConnectRef.current;
+      if (running) return running;
+
+      const task = (async (): Promise<ConnectionResult> => {
+        const sealed = await getSetting('session');
+        if (!sealed) return 'expired';
+
+        let session: string;
+        try {
+          session = bytesToUtf8(vault.decryptBytes(fromBase64(sealed)));
+        } catch {
+          await removeSetting('session');
+          setAccount(null);
+          setOffline(false);
+          setInfo('Saved Telegram session expired. Sign in again.');
+          return 'expired';
+        }
+
+        let me: TelegramAccount;
+        try {
+          me = await telegramService.connectWithSession(credentials, session);
+        } catch (failure) {
+          telegramService.dispose();
+          setAccount(null);
+          if (isExpiredSession(failure)) {
+            await removeSetting('session');
+            setOffline(false);
+            setInfo('Saved Telegram session expired. Sign in again.');
+            return 'expired';
+          }
+          // No socket, but the saved login is still good. Keep it and stay in
+          // the cached library instead of deleting the session and asking the
+          // user to sign in again while they may simply be offline.
+          setOffline(true);
+          return 'offline';
+        }
+
+        // The user may have locked or signed out while the socket was opening.
+        if (!vault.isUnlocked) {
+          telegramService.dispose();
+          return 'offline';
+        }
+
+        setOffline(false);
+        setAccount(me);
+        setStage('ready');
+        try {
+          await loadChannels(null);
+        } catch (failure) {
+          // The session is valid; a channel hiccup must not force a new login.
+          setInfo(`Signed in, but channels did not load: ${cipherErrorMessage(failure)}.`);
+        }
+        return 'online';
+      })();
+
+      sessionConnectRef.current = task;
       try {
-        const session = bytesToUtf8(vault.decryptBytes(fromBase64(sealed)));
-        me = await telegramService.connectWithSession(credentials, session);
-      } catch (failure) {
-        await removeSetting('session');
-        setInfo(`Saved Telegram session expired: ${cipherErrorMessage(failure)}`);
-        return false;
+        return await task;
+      } finally {
+        if (sessionConnectRef.current === task) sessionConnectRef.current = null;
       }
-      setAccount(me);
-      setStage('ready');
-      try {
-        await loadChannels(null);
-      } catch (failure) {
-        // The session is valid; a channel hiccup must not force a new login.
-        setInfo(`Signed in, but channels did not load: ${cipherErrorMessage(failure)}.`);
-      }
-      return true;
     },
     [loadChannels],
   );
 
+  /**
+   * Retries the saved session after an offline open. Used by pull-to-refresh
+   * and by the background timer while the app is in front.
+   */
+  const retryConnection = useCallback(async (): Promise<void> => {
+    if (stage !== 'ready' || account || !vault.isUnlocked) return;
+    if (!(await readOr(() => getSetting('session'), null))) {
+      setOffline(false);
+      setStage('login');
+      return;
+    }
+    const result = await connectStoredSession(await readCredentials());
+    if (result === 'expired') setStage('login');
+  }, [account, connectStoredSession, readCredentials, stage]);
+
+  // A dead network should heal by itself: while the cached library is open and
+  // Telegram is still unreachable, retry gently, and immediately on foreground.
+  useEffect(() => {
+    if (stage !== 'ready' || account || !offline) return;
+    const tick = (): void => {
+      void retryConnection();
+    };
+    const timer = setInterval(tick, 20_000);
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') tick();
+    });
+    return () => {
+      clearInterval(timer);
+      subscription.remove();
+    };
+  }, [account, offline, retryConnection, stage]);
+
   const enterVault = useCallback(async (): Promise<void> => {
+    setOffline(false);
     setStage('ready');
     try {
       await loadChannels(null);
@@ -310,14 +482,57 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     }
   }, [loadChannels]);
 
+  /**
+   * After a successful unlock, refresh the copy "stay unlocked" promises, and
+   * repair the fingerprint item if an attempt failed. Any unlock also clears a
+   * previous "locked by hand" mark.
+   */
+  const rememberPassphrase = useCallback(async (): Promise<void> => {
+    // Entry, not current: a reset vault derives from the original passphrase,
+    // but quick unlock must store the new one that opens the wrapper.
+    const passphrase = vault.currentEntryPassphrase;
+    await setSetting('lockedByUser', '0');
+    if (!passphrase) return;
+    if (stayUnlockedRef.current) {
+      await saveBackgroundPassphrase(passphrase).catch(() => undefined);
+      const record = vault.quickUnlockRecord();
+      if (record) await saveStayUnlockedRecord(record).catch(() => undefined);
+    }
+    // The fingerprint item is only rewritten when it needs repair: rewriting it
+    // on every unlock costs a second device prompt and buys nothing, because an
+    // unlock cannot change the key that item already holds.
+    if (
+      biometricRepairRef.current &&
+      (await readOr(() => getSetting('biometricUnlock'), '0')) === '1'
+    ) {
+      const record = vault.quickUnlockRecord();
+      if (record) {
+        try {
+          await saveQuickUnlockRecord(record);
+          biometricRepairRef.current = false;
+        } catch {
+          // Keystore refused the write; the next unlock can retry.
+        }
+      }
+    }
+  }, []);
+
   const unlockVault = useCallback(
-    async (passphrase: string, mode: 'create' | 'unlock'): Promise<void> => {
+    async (
+      passphrase: string,
+      mode: 'create' | 'unlock',
+      isCancelled?: () => boolean,
+    ): Promise<void> => {
+      const cancelled = isCancelled ?? ((): boolean => false);
       setBusy(true);
       setError(null);
       setKeyProgress(0);
       try {
         const credentials = await readCredentials();
-        const onProgress = (fraction: number): void => setKeyProgress(fraction);
+        // A cancelled attempt must stop moving the bar the passphrase form sees.
+        const onProgress = (fraction: number): void => {
+          if (!cancelled()) setKeyProgress(fraction);
+        };
 
         if (mode === 'create') {
           const result = await vault.unlock(passphrase, { onProgress });
@@ -346,18 +561,189 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
             onProgress,
           });
         }
-        const connected = await connectStoredSession(credentials);
-        if (!connected) setStage('login');
+        // The passphrase form may have taken over while the key was derived.
+        if (cancelled()) return;
+        await rememberPassphrase();
+        if (cancelled()) return;
+        // Open on the local cache right away; Telegram can catch up behind it.
+        setStage('ready');
+        void (async () => {
+          try {
+            const result = await connectStoredSession(credentials);
+            if (result === 'expired') setStage('login');
+          } catch {
+            setOffline(true);
+          }
+        })();
       } catch (failure) {
+        if (cancelled()) return;
         setError(cipherErrorMessage(failure));
         throw failure;
       } finally {
-        setBusy(false);
-        setKeyProgress(null);
+        // A cancelled attempt already reset these; a newer one may own them now.
+        if (!cancelled()) {
+          setBusy(false);
+          setKeyProgress(null);
+        }
       }
     },
-    [connectStoredSession, enterVault, readCredentials],
+    [connectStoredSession, readCredentials, rememberPassphrase],
   );
+
+  /*
+   * "Stay unlocked" opens this phone's vault by itself, except after the user
+   * locked it by hand. A stored key that no longer matches (the passphrase was
+   * reset elsewhere) drops the switch instead of failing silently.
+   */
+  useEffect(() => {
+    if (stage !== 'ready' || !needsBootConnectRef.current) return;
+    needsBootConnectRef.current = false;
+    void (async () => {
+      try {
+        const credentials = await readCredentials();
+        const result = await connectStoredSession(credentials);
+        if (result === 'expired') setStage('login');
+      } catch {
+        setOffline(true);
+      }
+    })();
+  }, [connectStoredSession, readCredentials, stage]);
+
+  useEffect(() => {
+    if (silentUnlockTried.current) return;
+    if (stage !== 'unlock' || !hasVault || !stayUnlocked) return;
+    silentUnlockTried.current = true;
+    void (async () => {
+      if ((await readOr(() => getSetting('lockedByUser'), '0')) === '1') return;
+      const passphrase = await readBackgroundPassphrase();
+      if (!passphrase) return;
+      try {
+        await unlockVault(passphrase, 'unlock');
+      } catch {
+        await clearBackgroundPassphrase();
+        await clearStayUnlockedRecord();
+        setStayUnlockedState(false);
+        await setSetting('stayUnlocked', '0');
+        setInfo('The saved unlock key no longer matches this vault. Enter your passphrase.');
+      }
+    })();
+  }, [hasVault, stage, stayUnlocked, unlockVault]);
+
+  const setStayUnlocked = useCallback(async (value: boolean): Promise<void> => {
+    setStayUnlockedState(value);
+    stayUnlockedRef.current = value;
+    await setSetting('stayUnlocked', value ? '1' : '0');
+    if (!value) {
+      await clearBackgroundPassphrase();
+      await clearStayUnlockedRecord();
+      return;
+    }
+    const passphrase = vault.currentEntryPassphrase;
+    if (passphrase) await saveBackgroundPassphrase(passphrase).catch(() => undefined);
+    const record = vault.quickUnlockRecord();
+    if (record) await saveStayUnlockedRecord(record).catch(() => undefined);
+    await setSetting('lockedByUser', '0');
+  }, []);
+
+  const setBiometricEnabled = useCallback(async (value: boolean): Promise<void> => {
+    setError(null);
+    try {
+      biometricRepairRef.current = false;
+      if (value) {
+        const record = vault.quickUnlockRecord();
+        if (!record) throw new Error('Open your library once, then turn this on.');
+        await saveQuickUnlockRecord(record);
+      } else {
+        await clearBiometricPassphrase();
+      }
+      setBiometricEnabledState(value);
+      await setSetting('biometricUnlock', value ? '1' : '0');
+    } catch (failure) {
+      setError(cipherErrorMessage(failure));
+      throw failure;
+    }
+  }, []);
+
+  const unlockWithBiometrics = useCallback(async (): Promise<boolean> => {
+    const attempt = unlockAttemptRef.current + 1;
+    unlockAttemptRef.current = attempt;
+    const cancelled = (): boolean => attempt !== unlockAttemptRef.current;
+
+    // Reading the item is what makes the phone show its fingerprint prompt.
+    const saved = await readQuickUnlockRecord();
+    // The passphrase form may have taken over while the prompt was open.
+    if (cancelled()) return false;
+    if (saved.status === 'cancelled') return false;
+    if (saved.status === 'missing') {
+      // New biometrics invalidate the keystore item; repair it after a passphrase
+      // unlock instead of leaving the switch on with nothing behind it.
+      biometricRepairRef.current = true;
+      setInfo('Fingerprint unlock needs refreshing. Enter your vault passphrase once.');
+      return false;
+    }
+
+    const forget = (): void => {
+      // This item cannot open the vault any more (older format, reset elsewhere).
+      // It is rewritten after the next passphrase unlock, not deleted here, so
+      // the repair can happen while the user is already on the form.
+      biometricRepairRef.current = true;
+      setError(null);
+      setInfo('Fingerprint unlock needs refreshing. Enter your vault passphrase once.');
+    };
+
+    if (saved.status === 'legacy') {
+      // Older builds kept the passphrase only: open once, then upgrade the item
+      // so the next unlock skips the slow key derivation.
+      try {
+        await unlockVault(saved.passphrase, 'unlock', cancelled);
+      } catch {
+        if (cancelled()) return false;
+        forget();
+        return false;
+      }
+      if (cancelled()) return false;
+      const record = vault.quickUnlockRecord();
+      if (record) await saveQuickUnlockRecord(record).catch(() => undefined);
+      successHaptic();
+      return true;
+    }
+
+    const profile = await readOr(() => getJsonSetting<VaultProfile>('vaultProfile'), null);
+    if (!profile || !vault.restoreQuickUnlock(saved.record, profile.verifierB64)) {
+      forget();
+      return false;
+    }
+    if (cancelled()) return false;
+
+    // The key is back, so the lock screen has done its job. Saved channels are
+    // already in state from boot, so the cached gallery can mount now while the
+    // Telegram handshake finishes in the background.
+    setStage('ready');
+    successHaptic();
+    void (async () => {
+      try {
+        await setSetting('lockedByUser', '0');
+        const result = await connectStoredSession(await readCredentials());
+        if (result === 'expired') setStage('login');
+      } catch (failure) {
+        // The gallery is already open; do not kick the user back to login when
+        // the saved cache can still be used offline.
+        setError(cipherErrorMessage(failure));
+        setOffline(true);
+      }
+    })();
+    return true;
+  }, [connectStoredSession, readCredentials, unlockVault]);
+
+  /**
+   * The passphrase form took over: stop a biometric unlock that is still in
+   * flight so its loader and result cannot replace what the user types.
+   */
+  const cancelUnlock = useCallback((): void => {
+    unlockAttemptRef.current += 1;
+    setBusy(false);
+    setKeyProgress(null);
+  }, []);
 
   /** Saves the new vault after the user confirms the recovery words. */
   const confirmRecoverySetup = useCallback(async (): Promise<void> => {
@@ -371,6 +757,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       setHasRecovery(true);
       pendingProfile.current = null;
       setRecoverySetup(null);
+      await rememberPassphrase();
 
       const pending = pendingSession.current;
       if (pending) {
@@ -380,15 +767,16 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         return;
       }
       const credentials = await readCredentials();
-      const connected = await connectStoredSession(credentials);
-      if (!connected) setStage('login');
+      const result = await connectStoredSession(credentials);
+      if (result === 'expired') setStage('login');
+      else setStage('ready');
     } catch (failure) {
       setError(cipherErrorMessage(failure));
       throw failure;
     } finally {
       setBusy(false);
     }
-  }, [connectStoredSession, enterVault, readCredentials]);
+  }, [connectStoredSession, enterVault, readCredentials, rememberPassphrase]);
 
   /** Closing the recovery sheet cancels vault creation, like the web app. */
   const cancelRecoverySetup = useCallback(async (): Promise<void> => {
@@ -423,7 +811,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         // The Telegram handshake does not need the new wrapper, so it runs while
         // the phone is still deriving the key instead of after it.
         const credentials = await readCredentials();
-        const reconnect = connectStoredSession(credentials).catch(() => false);
+        const reconnect = connectStoredSession(credentials).catch(() => 'offline' as const);
 
         // One derivation is enough: the wrapper is created and stored with the
         // same passphrase, so a second derive just to re-check it only added wait.
@@ -435,8 +823,12 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         await setJsonSetting('vaultProfile', next);
         setHasRecovery(true);
         setKeyProgress(1);
+        // The wrapper made the new passphrase the way in; refresh the copies the
+        // fingerprint and "stay unlocked" switches keep, which still hold the
+        // old one and would no longer open this vault.
+        await rememberPassphrase();
 
-        const connected = await reconnect;
+        const connection = await reconnect;
 
         // Publish the new wrapper so another device can use the new passphrase.
         // Saved channels, because the unlocked screen has not loaded them yet.
@@ -460,9 +852,11 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         }
 
         setInfo(
-          connected
+          connection === 'online'
             ? 'Passphrase reset. Your photos and channels are unchanged.'
-            : 'Passphrase reset. Unlock again with the new passphrase; your photos are unchanged.',
+            : connection === 'offline'
+              ? 'Passphrase reset. You are offline; saved photos stay available.'
+              : 'Passphrase reset. Sign in again with Telegram; your photos are unchanged.',
         );
         return true;
       } catch (failure) {
@@ -473,7 +867,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         setKeyProgress(null);
       }
     },
-    [connectStoredSession, readCredentials, readSavedChannels, selectedChannels],
+    [connectStoredSession, readCredentials, readSavedChannels, rememberPassphrase, selectedChannels],
   );
 
   const setEncryptUploads = useCallback((value: boolean): void => {
@@ -487,8 +881,15 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     telegramService.dispose();
     pendingSession.current = null;
     pendingProfile.current = null;
+    await clearBackgroundPassphrase();
+    await clearStayUnlockedRecord();
+    await clearBiometricPassphrase();
+    setStayUnlockedState(false);
+    setBiometricEnabledState(false);
     await resetLocalDatabase();
     setAccount(null);
+    setOffline(false);
+    setOffline(false);
     setChannels([]);
     setSelectedChannels([]);
     setHasVault(false);
@@ -507,6 +908,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     // Save the session before touching channels, so a slow or forbidden
     // channel can never lose a successful Telegram sign-in.
     const session = await telegramService.exportSession();
+    setOffline(false);
     setAccount(telegramService.currentAccount);
     if (!vault.isUnlocked) {
       // No key yet: hold the session in memory and ask for a passphrase next.
@@ -624,14 +1026,21 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
 
   const refreshChannels = useCallback(async (): Promise<void> => {
     setBusy(true);
+    setError(null);
     try {
+      if (!account) {
+        // Offline: refresh is a reconnect attempt; the list comes back through
+        // loadChannels once the saved session opens.
+        await retryConnection();
+        return;
+      }
       await loadChannels(selectedChannels);
     } catch (failure) {
       setError(cipherErrorMessage(failure));
     } finally {
       setBusy(false);
     }
-  }, [loadChannels, selectedChannels]);
+  }, [account, loadChannels, retryConnection, selectedChannels]);
 
   /** Adds or removes one gallery channel; switching is never blocked. */
   const toggleChannel = useCallback((choice: ChannelChoice): void => {
@@ -718,21 +1127,39 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     vault.lock();
     telegramService.dispose();
     setAccount(null);
+    setOffline(false);
     setChannels([]);
     setStage('unlock');
     setInfo(null);
+    // A lock by hand has to hold on the next start too, otherwise "stay
+    // unlocked" would quietly open the vault again.
+    await setSetting('lockedByUser', '1');
   }, []);
 
   const signOut = useCallback(async (): Promise<void> => {
     telegramService.dispose();
     await removeSetting('session');
     setAccount(null);
+    setOffline(false);
     setChannels([]);
     setSelectedChannels([]);
     await removeSetting('channels');
     await removeSetting('channel');
+    // Signing out drops the quick-unlock copies, so the two switches have to be
+    // saved off as well; otherwise they come back on with no key behind them.
+    await clearBackgroundPassphrase();
+    await clearStayUnlockedRecord();
+    await clearBiometricPassphrase();
+    setStayUnlockedState(false);
+    setBiometricEnabledState(false);
+    await setSetting('stayUnlocked', '0').catch(() => undefined);
+    await setSetting('biometricUnlock', '0').catch(() => undefined);
     vault.lock();
-    setStage('unlock');
+    setError(null);
+    setInfo(null);
+    // The Telegram session is gone, so the next step is the login screen. The
+    // vault itself stays on the phone and is asked for after signing back in.
+    setStage('login');
   }, []);
 
   const clearMessages = useCallback((): void => {
@@ -751,7 +1178,16 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       hasRecovery,
       recoverySetup,
       encryptUploads,
+      biometric,
+      biometricEnabled,
+      stayUnlocked,
+      setBiometricEnabled,
+      setStayUnlocked,
+      unlockWithBiometrics,
+      cancelUnlock,
       account,
+      offline,
+      retryConnection,
       channels,
       selectedChannels,
       channel,
@@ -796,7 +1232,16 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       hasRecovery,
       recoverySetup,
       encryptUploads,
+      biometric,
+      biometricEnabled,
+      stayUnlocked,
+      setBiometricEnabled,
+      setStayUnlocked,
+      unlockWithBiometrics,
+      cancelUnlock,
       account,
+      offline,
+      retryConnection,
       channels,
       selectedChannels,
       channel,
