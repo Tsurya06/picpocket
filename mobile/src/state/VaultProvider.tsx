@@ -36,12 +36,14 @@ import { appCredentials } from '../lib/telegram/appCredentials';
 import {
   biometricInfo,
   clearBackgroundPassphrase,
+  clearBackgroundSession,
   clearBiometricPassphrase,
   clearStayUnlockedRecord,
   readBackgroundPassphrase,
   readQuickUnlockRecord,
   readStayUnlockedRecord,
   saveBackgroundPassphrase,
+  saveBackgroundSession,
   saveQuickUnlockRecord,
   saveStayUnlockedRecord,
   type BiometricInfo,
@@ -104,6 +106,7 @@ interface VaultContextValue {
   /** Stops an in-flight biometric unlock so the passphrase form can take over. */
   cancelUnlock: () => void;
   readonly account: TelegramAccount | null;
+  readonly avatarUri: string | null;
   /** Telegram could not be reached; the cached library is still usable. */
   readonly offline: boolean;
   /** Retries the saved Telegram session after an offline open. */
@@ -181,6 +184,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [hasVault, setHasVault] = useState(false);
+  const [avatarUri, setAvatarUri] = useState<string | null>(null);
   const [hasRecovery, setHasRecovery] = useState(false);
   const [recoverySetup, setRecoverySetup] = useState<{
     readonly words: string;
@@ -351,6 +355,15 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     if (stayUnlockedSaved && (await readOr(() => getSetting('lockedByUser'), '0')) !== '1') {
       const stayRecord = await readStayUnlockedRecord();
       if (stayRecord && vault.restoreQuickUnlock(stayRecord, profile.verifierB64)) {
+        const pubB64 = vault.getPublicUploadKeyB64();
+        if (pubB64) void setSetting('backgroundUploadPubKey', pubB64).catch(() => undefined);
+        void getSetting('session')
+          .then((sealedSession) => {
+            if (!sealedSession) return;
+            const plain = bytesToUtf8(vault.decryptBytes(fromBase64(sealedSession)));
+            return saveBackgroundSession(plain);
+          })
+          .catch(() => undefined);
         silentUnlockTried.current = true;
         needsBootConnectRef.current = true;
         setStage('ready');
@@ -488,6 +501,21 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
    * previous "locked by hand" mark.
    */
   const rememberPassphrase = useCallback(async (): Promise<void> => {
+    const pubB64 = vault.getPublicUploadKeyB64();
+    if (pubB64) {
+      await setSetting('backgroundUploadPubKey', pubB64).catch(() => undefined);
+    }
+    if (vault.isUnlocked) {
+      const sealedSession = await getSetting('session').catch(() => null);
+      if (sealedSession) {
+        try {
+          const plainSession = bytesToUtf8(vault.decryptBytes(fromBase64(sealedSession)));
+          await saveBackgroundSession(plainSession);
+        } catch {
+          // Ignore malformed session; sign-in refreshes it.
+        }
+      }
+    }
     // Entry, not current: a reset vault derives from the original passphrase,
     // but quick unlock must store the new one that opens the wrapper.
     const passphrase = vault.currentEntryPassphrase;
@@ -535,6 +563,48 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         };
 
         if (mode === 'create') {
+          // On a reinstall, check if an existing vault header in Telegram
+          // already unlocks with this passphrase so we adopt its original salt
+          // and 24-word recovery instead of minting a mismatched new vault.
+          const existingHeaders = await telegramService.findAllVaultHeaders().catch(() => []);
+          for (const header of existingHeaders) {
+            if (cancelled()) return;
+            try {
+              const adopted = await vault.unlock(passphrase, {
+                saltB64: header.saltB64,
+                verifierB64: header.verifierB64,
+                ...(header.passphraseWrap
+                  ? { passphraseWrap: header.passphraseWrap as PassphraseWrap }
+                  : {}),
+                onProgress,
+              });
+              if (cancelled()) return;
+              const profile: VaultProfile = {
+                ...adopted,
+                ...(header.recovery ? { recovery: header.recovery as VaultRecovery } : {}),
+                ...(header.passphraseWrap
+                  ? { passphraseWrap: header.passphraseWrap as PassphraseWrap }
+                  : {}),
+              };
+              await setJsonSetting('vaultProfile', profile);
+              setHasVault(true);
+              setHasRecovery(Boolean(profile.recovery));
+              const session = pendingSession.current ?? (await telegramService.exportSession());
+              if (session) {
+                await setSetting('session', toBase64(vault.encryptBytes(utf8ToBytes(session))));
+                await saveBackgroundSession(session).catch(() => undefined);
+                pendingSession.current = null;
+              }
+              await rememberPassphrase();
+              if (cancelled()) return;
+              setStage('ready');
+              await loadChannels(null);
+              return;
+            } catch {
+              // Header belongs to a different passphrase; try the next one.
+            }
+          }
+
           const result = await vault.unlock(passphrase, { onProgress });
           // The words are shown before the vault is written, exactly like the
           // web app's "save your recovery key" step.
@@ -587,7 +657,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         }
       }
     },
-    [connectStoredSession, readCredentials, rememberPassphrase],
+    [connectStoredSession, loadChannels, readCredentials, rememberPassphrase],
   );
 
   /*
@@ -763,6 +833,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       if (pending) {
         pendingSession.current = null;
         await setSetting('session', toBase64(vault.encryptBytes(utf8ToBytes(pending))));
+        await saveBackgroundSession(pending).catch(() => undefined);
         await enterVault();
         return;
       }
@@ -882,6 +953,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     pendingSession.current = null;
     pendingProfile.current = null;
     await clearBackgroundPassphrase();
+    await clearBackgroundSession();
+    await removeSetting('backgroundUploadPubKey').catch(() => undefined);
     await clearStayUnlockedRecord();
     await clearBiometricPassphrase();
     setStayUnlockedState(false);
@@ -917,6 +990,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       return;
     }
     await setSetting('session', toBase64(vault.encryptBytes(utf8ToBytes(session))));
+    await saveBackgroundSession(session).catch(() => undefined);
     setStage('ready');
     try {
       await loadChannels(null);
@@ -1138,6 +1212,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
 
   const signOut = useCallback(async (): Promise<void> => {
     telegramService.dispose();
+    setAvatarUri(null);
     await removeSetting('session');
     setAccount(null);
     setOffline(false);
@@ -1148,6 +1223,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     // Signing out drops the quick-unlock copies, so the two switches have to be
     // saved off as well; otherwise they come back on with no key behind them.
     await clearBackgroundPassphrase();
+    await clearBackgroundSession();
+    await removeSetting('backgroundUploadPubKey').catch(() => undefined);
     await clearStayUnlockedRecord();
     await clearBiometricPassphrase();
     setStayUnlockedState(false);
@@ -1166,6 +1243,20 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     setError(null);
     setInfo(null);
   }, []);
+
+  useEffect(() => {
+    if (!account) return;
+    let alive = true;
+    void telegramService
+      .getMyAvatarUri()
+      .then((uri) => {
+        if (alive && uri) setAvatarUri(uri);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [account]);
 
   const value = useMemo<VaultContextValue>(
     () => ({
@@ -1186,6 +1277,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       unlockWithBiometrics,
       cancelUnlock,
       account,
+      avatarUri,
       offline,
       retryConnection,
       channels,
@@ -1240,6 +1332,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       unlockWithBiometrics,
       cancelUnlock,
       account,
+      avatarUri,
       offline,
       retryConnection,
       channels,

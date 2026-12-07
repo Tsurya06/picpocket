@@ -5,7 +5,8 @@
  * with `FLOOD_WAIT_n` and, if ignored, can restrict the account. This engine
  * gives every caller one shared queue:
  *
- *  - one in-flight write at a time, with a 0.7–1.2 s jittered gap between starts
+ *  - one in-flight write at a time, with a jittered gap between starts that
+ *    follows the user's upload speed profile (see `pacing.ts`)
  *  - up to three concurrent reads, lightly spaced
  *  - automatic `FLOOD_WAIT_n` sleep (plus a one-second safety margin) and retry
  *  - exponential backoff for transient network/DC errors
@@ -14,6 +15,8 @@
  * It is transport-only: UI code can subscribe for status, but no caller has to
  * know about flood waits to be safe.
  */
+
+import { writeGapMs } from './pacing';
 
 export type AntiBanKind = 'read' | 'write';
 
@@ -51,11 +54,10 @@ const MAX_FLOOD_RETRIES = 3;
 
 /**
  * Compliance with official Telegram Anti-Flood specifications:
- * User-account writes must be human-paced (5s–12s gap) to prevent automated
- * spam heuristics and PEER_FLOOD bans.
+ * User-account writes must be human-paced to prevent automated spam
+ * heuristics and PEER_FLOOD bans. The write gap itself lives in `pacing.ts`
+ * so the user can trade safety for speed in Settings.
  */
-const BASE_WRITE_GAP_MS = 6000;
-const WRITE_JITTER_MS = 6000;
 const BASE_READ_GAP_MS = 150;
 const READ_JITTER_MS = 250;
 
@@ -222,9 +224,11 @@ class AntiBanEngine {
 
   private start(entry: QueueEntry): void {
     entry.cleanup?.();
-    const jitter = entry.kind === 'write' ? WRITE_JITTER_MS : READ_JITTER_MS;
-    const base = entry.kind === 'write' ? BASE_WRITE_GAP_MS : BASE_READ_GAP_MS;
-    this.nextStartAt = Date.now() + base + Math.random() * jitter;
+    const gap =
+      entry.kind === 'write'
+        ? writeGapMs()
+        : BASE_READ_GAP_MS + Math.random() * READ_JITTER_MS;
+    this.nextStartAt = Date.now() + gap;
     this.active += 1;
     if (entry.kind === 'write') this.activeWrites += 1;
     this.emit();

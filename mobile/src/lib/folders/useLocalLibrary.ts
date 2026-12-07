@@ -7,7 +7,7 @@
  * between the cloud library and the device: you can see everything, and you
  * decide what goes up.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Directory } from 'expo-file-system';
 import { listFolderFiles } from '../db';
 import { scanFolder } from './scan';
@@ -23,14 +23,23 @@ export interface LocalPhoto {
   readonly uploaded: boolean;
 }
 
+export interface LocalUploadProgress {
+  readonly done: number;
+  readonly total: number;
+}
+
 export interface LocalLibrary {
   readonly items: readonly LocalPhoto[];
   readonly loading: boolean;
   readonly error: string | null;
   /** Id of the photo currently leaving the phone, if any. */
   readonly uploadingId: string | null;
+  readonly batchProgress: LocalUploadProgress | null;
   readonly pending: number;
   readonly refresh: () => void;
+  readonly markUnuploaded: (
+    deleted: readonly { readonly fileName: string; readonly size: number; readonly localUri?: string }[],
+  ) => void;
   readonly upload: (photo: LocalPhoto) => void;
   readonly uploadAll: () => void;
   readonly stop: () => void;
@@ -44,7 +53,7 @@ interface Options {
   readonly revision: number;
   readonly enabled: boolean;
   /** Called with the uploaded photo and its new message id. */
-  readonly onUploaded: (photo: LocalPhoto, messageId: number) => void;
+  readonly onUploaded: (photo: LocalPhoto, messageId: number, takenAt?: number) => void;
 }
 
 const PAUSE_MS = 350;
@@ -65,6 +74,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [uploadingId, setUploadingId] = useState<string | null>(null);
+  const [batchProgress, setBatchProgress] = useState<LocalUploadProgress | null>(null);
   const [token, setToken] = useState(0);
 
   const aliveRef = useRef(true);
@@ -95,6 +105,32 @@ export function useLocalLibrary(options: Options): LocalLibrary {
     forgetLocalLibrary();
     setToken((value) => value + 1);
   }, []);
+
+  const markUnuploaded = useCallback(
+    (
+      deleted: readonly { readonly fileName: string; readonly size: number; readonly localUri?: string }[],
+    ) => {
+      if (deleted.length === 0) return;
+      const matches = (photo: LocalPhoto): boolean =>
+        deleted.some(
+          (entry) =>
+            (entry.localUri && entry.localUri === photo.file.file.uri) ||
+            (entry.fileName === photo.file.name && entry.size === photo.file.size),
+        );
+      setItems((current) => {
+        let changed = false;
+        const next = current.map((photo) => {
+          if (!photo.uploaded || !matches(photo)) return photo;
+          changed = true;
+          return { ...photo, uploaded: false };
+        });
+        if (!changed) return current;
+        if (lastLoad) lastLoad = { ...lastLoad, items: next };
+        return next;
+      });
+    },
+    [],
+  );
 
   const folderKey = folders.map((folder) => folder.uri).join('|');
 
@@ -137,75 +173,75 @@ export function useLocalLibrary(options: Options): LocalLibrary {
       setLoading(true);
       setError(null);
       void (async () => {
-      try {
-        const next: LocalPhoto[] = [];
-        let lastPush = 0;
-        for (const folder of foldersRef.current) {
-          if (controller.signal.aborted) return;
-          const rows = await listFolderFiles(folder.uri, channelId);
-          const known = new Map<string, { size: number; modifiedAt: number }>(
-            rows.map((row) => [row.path, { size: row.size, modifiedAt: row.modifiedAt }]),
-          );
-          const indexed = new Map(rows.map((row) => [row.path, row]));
-          // `fast` only lists names (one native call per folder instead of one
-          // per file); a photo's real size and time are read when it uploads.
-          const toPhoto = (file: FolderFile): LocalPhoto => {
-            const row = indexed.get(file.path);
-            return {
-              id: `${folder.uri}#${file.path}`,
-              folderUri: folder.uri,
-              folderName: folder.name,
-              file,
-              uploaded:
-                row !== undefined && row.deletedAt === undefined && row.signature === file.signature,
+        try {
+          const next: LocalPhoto[] = [];
+          let lastPush = 0;
+          for (const folder of foldersRef.current) {
+            if (controller.signal.aborted) return;
+            const rows = await listFolderFiles(folder.uri, channelId);
+            const known = new Map<string, { size: number; modifiedAt: number }>(
+              rows.map((row) => [row.path, { size: row.size, modifiedAt: row.modifiedAt }]),
+            );
+            const indexed = new Map(rows.map((row) => [row.path, row]));
+            // `fast` only lists names (one native call per folder instead of one
+            // per file); a photo's real size and time are read when it uploads.
+            const toPhoto = (file: FolderFile): LocalPhoto => {
+              const row = indexed.get(file.path);
+              return {
+                id: `${folder.uri}#${file.path}`,
+                folderUri: folder.uri,
+                folderName: folder.name,
+                file,
+                uploaded:
+                  row !== undefined && row.deletedAt === undefined && row.signature === file.signature,
+              };
             };
-          };
-          const scan = await scanFolder(new Directory(folder.uri), {
-            known,
-            fast: true,
-            signal: controller.signal,
-            // Tiles appear while the folder is still being read: no spinner
-            // waiting for the whole listing.
-            onFound: (found) => {
-              if (!alive) return;
-              const now = Date.now();
-              if (now - lastPush < 250) return;
-              lastPush = now;
-              if (found.length === next.length) return;
-              const seen = new Set(next.map((photo) => photo.id));
-              for (const file of found) {
-                const photo = toPhoto(file);
-                if (!seen.has(photo.id)) next.push(photo);
-              }
-              setItems([...next]);
-            },
+            const scan = await scanFolder(new Directory(folder.uri), {
+              known,
+              fast: true,
+              signal: controller.signal,
+              // Tiles appear while the folder is still being read: no spinner
+              // waiting for the whole listing.
+              onFound: (found) => {
+                if (!alive) return;
+                const now = Date.now();
+                if (now - lastPush < 250) return;
+                lastPush = now;
+                if (found.length === next.length) return;
+                const seen = new Set(next.map((photo) => photo.id));
+                for (const file of found) {
+                  const photo = toPhoto(file);
+                  if (!seen.has(photo.id)) next.push(photo);
+                }
+                setItems([...next]);
+              },
+            });
+            const added = new Set(next.map((photo) => photo.id));
+            for (const file of scan.files) {
+              const photo = toPhoto(file);
+              if (added.has(photo.id)) continue;
+              added.add(photo.id);
+              next.push(photo);
+            }
+          }
+          next.sort((left, right) => {
+            if (right.file.modifiedAt !== left.file.modifiedAt) {
+              return right.file.modifiedAt - left.file.modifiedAt;
+            }
+            // Names without a known timestamp (never uploaded) sort by name, newest photo names first.
+            return right.file.name.localeCompare(left.file.name);
           });
-          const added = new Set(next.map((photo) => photo.id));
-          for (const file of scan.files) {
-            const photo = toPhoto(file);
-            if (added.has(photo.id)) continue;
-            added.add(photo.id);
-            next.push(photo);
+          if (alive) {
+            lastLoad = { key: cacheKey, revision, items: next };
+            setItems(next);
           }
-        }
-        next.sort((left, right) => {
-          if (right.file.modifiedAt !== left.file.modifiedAt) {
-            return right.file.modifiedAt - left.file.modifiedAt;
+        } catch (failure) {
+          if (alive && !controller.signal.aborted) {
+            setError(failure instanceof Error ? failure.message : 'Could not read the folders.');
           }
-          // Names without a known timestamp (never uploaded) sort by name, newest photo names first.
-          return right.file.name.localeCompare(left.file.name);
-        });
-        if (alive) {
-          lastLoad = { key: cacheKey, revision, items: next };
-          setItems(next);
+        } finally {
+          if (alive) setLoading(false);
         }
-      } catch (failure) {
-        if (alive && !controller.signal.aborted) {
-          setError(failure instanceof Error ? failure.message : 'Could not read the folders.');
-        }
-      } finally {
-        if (alive) setLoading(false);
-      }
       })();
     }, 180);
 
@@ -224,7 +260,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
       }
       setUploadingId(photo.id);
       try {
-        const messageId = await uploadFolderFile({
+        const { messageId, takenAt } = await uploadFolderFile({
           channelId,
           folderUri: photo.folderUri,
           file: photo.file,
@@ -241,7 +277,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
             return next;
           });
         }
-        onUploaded(photo, messageId);
+        onUploaded(photo, messageId, takenAt);
         return true;
       } catch (failure) {
         if (aliveRef.current && !controller.signal.aborted) {
@@ -276,32 +312,60 @@ export function useLocalLibrary(options: Options): LocalLibrary {
     const controller = new AbortController();
     abortRef.current = controller;
     uploadingRef.current = true;
+    setBatchProgress({ done: 0, total: todo.length });
     void (async () => {
       try {
-        for (const photo of todo) {
-          if (controller.signal.aborted) break;
-          const done = await uploadOne(photo, controller);
-          if (!done && controller.signal.aborted) break;
-          await sleep(PAUSE_MS);
+        for (let index = 0; index < todo.length; index += 1) {
+          const photo = todo[index];
+          if (!photo || controller.signal.aborted) break;
+          const ok = await uploadOne(photo, controller);
+          if (!ok && controller.signal.aborted) break;
+          if (aliveRef.current) {
+            setBatchProgress({ done: index + 1, total: todo.length });
+          }
+          if (index + 1 < todo.length) await sleep(PAUSE_MS);
         }
       } finally {
         uploadingRef.current = false;
         abortRef.current = null;
+        if (aliveRef.current) setBatchProgress(null);
       }
     })();
   }, [uploadOne]);
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
-  return {
-    items,
-    loading,
-    error,
-    uploadingId,
-    pending: items.reduce((count, item) => (item.uploaded ? count : count + 1), 0),
-    refresh,
-    upload,
-    uploadAll,
-    stop,
-  };
+  const pending = useMemo(
+    () => items.reduce((count, item) => (item.uploaded ? count : count + 1), 0),
+    [items],
+  );
+
+  return useMemo(
+    () => ({
+      items,
+      loading,
+      error,
+      uploadingId,
+      batchProgress,
+      pending,
+      refresh,
+      markUnuploaded,
+      upload,
+      uploadAll,
+      stop,
+    }),
+    [
+      batchProgress,
+      error,
+      items,
+      loading,
+      markUnuploaded,
+      pending,
+      refresh,
+      stop,
+      upload,
+      uploadAll,
+      uploadingId,
+    ],
+  );
 }

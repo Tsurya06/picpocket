@@ -115,6 +115,19 @@ export function useChannelVaults(options: {
               opened += 1;
             }
             mark(channelId, 'ready');
+            if (online) {
+              const healHeader =
+                profile.saltB64 === cached.saltB64
+                  ? {
+                      v: 1 as const,
+                      saltB64: cached.saltB64,
+                      verifierB64: cached.verifierB64,
+                      ...(profile.recovery ? { recovery: profile.recovery } : {}),
+                      ...(profile.passphraseWrap ? { passphraseWrap: profile.passphraseWrap } : {}),
+                    }
+                  : { v: 1 as const, saltB64: cached.saltB64, verifierB64: cached.verifierB64 };
+              void telegramService.healChannelHeader(channelId, healHeader).catch(() => undefined);
+            }
             continue;
           }
 
@@ -123,44 +136,86 @@ export function useChannelVaults(options: {
           // it is locked with another passphrase.
           if (!online) continue;
 
-          const headers = await telegramService.findChannelHeaders(channelId);
+          // O(1) fast path: check pinned message + channel description first
+          // before falling back to searching channel history.
+          const fast = await telegramService.getChannelFastHeaders(channelId);
+          if (!alive()) return;
+          const headers =
+            fast.headers.length > 0
+              ? fast.headers
+              : await telegramService.findChannelHeaders(channelId);
           if (!alive()) return;
 
           let matched = false;
-          for (const candidate of headers) {
-            if (await vault.syncChannelHeader(channelId, candidate.header.saltB64, candidate.header.verifierB64)) {
-              if (!alive()) return;
-              await putChannelKeyRow({ channelId, ...candidate.header });
+          const tryCandidates = async (
+            list: typeof headers,
+          ): Promise<boolean> => {
+            for (const candidate of list) {
+              if (
+                await vault.syncChannelHeader(
+                  channelId,
+                  candidate.header.saltB64,
+                  candidate.header.verifierB64,
+                  candidate.header.passphraseWrap as PassphraseWrap | undefined,
+                )
+              ) {
+                if (!alive()) return true;
+                await putChannelKeyRow({ channelId, ...candidate.header });
 
-              // A matching published header can carry a recovery key and a
-              // passphrase wrapper this phone has not saved yet (reinstall or
-              // passphrase reset on another device).
-              const recovery = candidate.header.recovery as VaultRecovery | undefined;
-              const passphraseWrap = candidate.header.passphraseWrap as
-                | PassphraseWrap
-                | undefined;
-              if ((recovery || passphraseWrap) && profile.saltB64 === candidate.header.saltB64) {
-                await setJsonSetting('vaultProfile', {
-                  ...profile,
-                  ...(profile.recovery || !recovery ? {} : { recovery }),
-                  ...(profile.passphraseWrap || !passphraseWrap ? {} : { passphraseWrap }),
-                });
-              }
+                const recovery = candidate.header.recovery as VaultRecovery | undefined;
+                const passphraseWrap = candidate.header.passphraseWrap as
+                  | PassphraseWrap
+                  | undefined;
+                if ((recovery || passphraseWrap) && profile.saltB64 === candidate.header.saltB64) {
+                  await setJsonSetting('vaultProfile', {
+                    ...profile,
+                    ...(profile.recovery || !recovery ? {} : { recovery }),
+                    ...(profile.passphraseWrap || !passphraseWrap ? {} : { passphraseWrap }),
+                  });
+                }
 
-              if (!readyRef.current.has(channelId)) {
-                readyRef.current.add(channelId);
-                opened += 1;
+                // Silently repair whichever copy (pinned message or description) is missing.
+                const healHeader =
+                  profile.saltB64 === candidate.header.saltB64
+                    ? {
+                        ...candidate.header,
+                        ...(profile.recovery && !candidate.header.recovery
+                          ? { recovery: profile.recovery }
+                          : {}),
+                        ...(profile.passphraseWrap && !candidate.header.passphraseWrap
+                          ? { passphraseWrap: profile.passphraseWrap }
+                          : {}),
+                      }
+                    : candidate.header;
+                void telegramService
+                  .healChannelHeader(channelId, healHeader, candidate.messageId)
+                  .catch(() => undefined);
+
+                if (!readyRef.current.has(channelId)) {
+                  readyRef.current.add(channelId);
+                  opened += 1;
+                }
+                mark(channelId, 'ready');
+                return true;
               }
-              matched = true;
-              mark(channelId, 'ready');
-              break;
             }
+            return false;
+          };
+
+          matched = await tryCandidates(headers);
+          if (!alive()) return;
+          let allHeaders = headers;
+          if (!matched && fast.headers.length > 0) {
+            allHeaders = await telegramService.findChannelHeaders(channelId);
+            if (!alive()) return;
+            matched = await tryCandidates(allHeaders);
+            if (!alive()) return;
           }
           if (matched) continue;
 
           // Nothing here opens with our passphrase: publish ours next to the
           // other vault's header so our own uploads stay readable elsewhere.
-          if (!headers.some((entry) => entry.header.saltB64 === profile.saltB64)) {
+          if (!allHeaders.some((entry) => entry.header.saltB64 === profile.saltB64)) {
             try {
               await telegramService.publishChannelHeader(channelId, {
                 v: 1,
@@ -175,7 +230,7 @@ export function useChannelVaults(options: {
           }
           if (!alive()) return;
 
-          const first = headers[0];
+          const first = allHeaders[0];
           if (first) {
             await putChannelKeyRow({ channelId, ...first.header });
             mark(channelId, 'locked');
@@ -208,13 +263,25 @@ export function useChannelVaults(options: {
     async (channelId: string, passphrase: string): Promise<boolean> => {
       setError(null);
       try {
-        const candidates: { saltB64: string; verifierB64: string }[] = [];
+        const candidates: {
+          saltB64: string;
+          verifierB64: string;
+          passphraseWrap?: PassphraseWrap;
+        }[] = [];
         const cached = await getChannelKeyRow(channelId);
         if (cached) candidates.push(cached);
 
         try {
           const headers = await telegramService.findChannelHeaders(channelId);
-          for (const entry of headers) candidates.push(entry.header);
+          for (const entry of headers) {
+            candidates.push({
+              saltB64: entry.header.saltB64,
+              verifierB64: entry.header.verifierB64,
+              ...(entry.header.passphraseWrap
+                ? { passphraseWrap: entry.header.passphraseWrap as PassphraseWrap }
+                : {}),
+            });
+          }
         } catch (failure) {
           if (candidates.length === 0) throw failure;
         }
@@ -237,6 +304,7 @@ export function useChannelVaults(options: {
               passphrase,
               candidate.saltB64,
               candidate.verifierB64,
+              candidate.passphraseWrap,
             );
             await putChannelKeyRow({ channelId, ...candidate });
             readyRef.current.add(channelId);
@@ -262,7 +330,13 @@ export function useChannelVaults(options: {
     setRecheckToken((value) => value + 1);
   }, []);
 
-  const lockedIds = ids.filter((id) => states.get(id) === 'locked');
+  const lockedIds = useMemo(
+    () => ids.filter((id) => states.get(id) === 'locked'),
+    [ids, states],
+  );
 
-  return { states, lockedIds, settled, version, error, unlock, recheck };
+  return useMemo(
+    () => ({ states, lockedIds, settled, version, error, unlock, recheck }),
+    [error, lockedIds, recheck, settled, states, unlock, version],
+  );
 }

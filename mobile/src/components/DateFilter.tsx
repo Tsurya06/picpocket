@@ -1,9 +1,12 @@
 /**
  * Gallery date filter: All time / Today / 7 days / 30 days / This year, plus a
- * custom YYYY-MM-DD range. Same presets as the web DateFilter.
+ * native date picker for custom From / To ranges.
  */
 import { useState } from 'react';
-import { Modal, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import DateTimePicker, {
+  type DateTimePickerEvent,
+} from '@react-native-community/datetimepicker';
 import Feather from '@expo/vector-icons/Feather';
 import { Button, Chip, Label } from '../ui';
 import { radius, space, useStyles, useTheme, type Palette } from '../theme';
@@ -20,6 +23,12 @@ const isoDay = (date: Date): string => {
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
   return `${date.getFullYear()}-${month}-${day}`;
+};
+
+const parseIsoDay = (value: string): Date => {
+  if (!value) return new Date();
+  const parsed = new Date(`${value}T12:00:00`);
+  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
 };
 
 const daysAgo = (days: number): string => {
@@ -58,6 +67,7 @@ export function DateFilter({ from, to, onChange }: DateFilterProps): React.JSX.E
   const [open, setOpen] = useState(false);
   const [draftFrom, setDraftFrom] = useState(from);
   const [draftTo, setDraftTo] = useState(to);
+  const [picking, setPicking] = useState<'from' | 'to' | null>(null);
   const [prevOpen, setPrevOpen] = useState(open);
 
   if (prevOpen !== open) {
@@ -65,6 +75,7 @@ export function DateFilter({ from, to, onChange }: DateFilterProps): React.JSX.E
     if (open) {
       setDraftFrom(from);
       setDraftTo(to);
+      setPicking(null);
     }
   }
 
@@ -90,6 +101,15 @@ export function DateFilter({ from, to, onChange }: DateFilterProps): React.JSX.E
     setDraftTo(range.to);
     onChange(range.from, range.to);
     setOpen(false);
+  };
+
+  const handleDatePicked = (event: DateTimePickerEvent, selected?: Date): void => {
+    const target = picking;
+    if (Platform.OS !== 'ios') setPicking(null);
+    if (event.type === 'dismissed' || !selected || !target) return;
+    const formatted = isoDay(selected);
+    if (target === 'from') setDraftFrom(formatted);
+    else setDraftTo(formatted);
   };
 
   return (
@@ -140,31 +160,50 @@ export function DateFilter({ from, to, onChange }: DateFilterProps): React.JSX.E
             <View style={styles.rangeRow}>
               <View style={styles.rangeField}>
                 <Label>From</Label>
-                <TextInput
-                  style={styles.input}
-                  value={draftFrom}
-                  onChangeText={setDraftFrom}
-                  placeholder="YYYY-MM-DD"
-                  placeholderTextColor={palette.muted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  keyboardType="numbers-and-punctuation"
-                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Pick start date"
+                  onPress={() => setPicking('from')}
+                  style={styles.dateButton}
+                >
+                  <Feather name="calendar" size={14} color={palette.muted} />
+                  <Text
+                    style={[styles.dateText, !draftFrom && styles.datePlaceholder]}
+                    numberOfLines={1}
+                  >
+                    {draftFrom ? shortDate(draftFrom) : 'Select date'}
+                  </Text>
+                </Pressable>
               </View>
               <View style={styles.rangeField}>
                 <Label>To</Label>
-                <TextInput
-                  style={styles.input}
-                  value={draftTo}
-                  onChangeText={setDraftTo}
-                  placeholder="YYYY-MM-DD"
-                  placeholderTextColor={palette.muted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  keyboardType="numbers-and-punctuation"
-                />
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Pick end date"
+                  onPress={() => setPicking('to')}
+                  style={styles.dateButton}
+                >
+                  <Feather name="calendar" size={14} color={palette.muted} />
+                  <Text
+                    style={[styles.dateText, !draftTo && styles.datePlaceholder]}
+                    numberOfLines={1}
+                  >
+                    {draftTo ? shortDate(draftTo) : 'Select date'}
+                  </Text>
+                </Pressable>
               </View>
             </View>
+
+            {picking ? (
+              <DateTimePicker
+                value={parseIsoDay(picking === 'from' ? draftFrom : draftTo)}
+                mode="date"
+                maximumDate={new Date()}
+                display={Platform.OS === 'ios' ? 'inline' : 'default'}
+                onChange={handleDatePicked}
+              />
+            ) : null}
+
             <View style={styles.actions}>
               <Button
                 label="Apply"
@@ -221,17 +260,20 @@ const createStyles = (colors: Palette) =>
     clearText: { fontSize: 11, fontWeight: '500', color: colors.muted },
     presets: { flexDirection: 'row', flexWrap: 'wrap', gap: space(2), rowGap: space(2) },
     rangeRow: { flexDirection: 'row', gap: space(3) },
-    rangeField: { flex: 1 },
-    input: {
+    rangeField: { flex: 1, gap: 4 },
+    dateButton: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: space(2),
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: colors.border,
       borderRadius: radius.md,
       paddingHorizontal: space(3),
       paddingVertical: space(2.5),
-      fontSize: 13,
-      color: colors.ink,
       backgroundColor: colors.bg,
       minHeight: 42,
     },
+    dateText: { fontSize: 13, color: colors.ink, flex: 1 },
+    datePlaceholder: { color: colors.muted },
     actions: { flexDirection: 'row', justifyContent: 'flex-end', gap: space(2) },
   });

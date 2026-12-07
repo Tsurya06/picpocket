@@ -1,12 +1,14 @@
 /** Caption conventions shared with the web app. */
 export const META_CAPTION_PREFIX = 'TGP1M:';
+export const META_SEALED_CAPTION_PREFIX = 'TGP2M:';
 export const THUMB_CAPTION_PREFIX = 'TGP1T:';
 export const BACKUP_CHUNK_PREFIX = 'WAB1C:';
 export const BACKUP_MANIFEST_PREFIX = 'WAB1M:';
 export const CHANNEL_HEADER_PREFIX = 'TGP1H:';
 
 export const isMetaCaption = (caption: string | null | undefined): boolean =>
-  typeof caption === 'string' && caption.startsWith(META_CAPTION_PREFIX);
+  typeof caption === 'string' &&
+  (caption.startsWith(META_CAPTION_PREFIX) || caption.startsWith(META_SEALED_CAPTION_PREFIX));
 
 export const isBackupCaption = (caption: string | null | undefined): boolean =>
   typeof caption === 'string' &&

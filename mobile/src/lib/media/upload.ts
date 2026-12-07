@@ -11,6 +11,7 @@ import { File } from 'expo-file-system';
 import { vault, type VaultMetadata } from '../crypto/vault';
 import { telegramService } from '../telegram/service';
 import { thumbCaptionFor } from '../telegram/captions';
+import { resolveMediaTakenAt } from './exifDate';
 
 const THUMB_EDGE = 512;
 const THUMB_QUALITY = 0.8;
@@ -53,6 +54,7 @@ export async function pickMedia(): Promise<readonly ImagePicker.ImagePickerAsset
     allowsMultipleSelection: true,
     selectionLimit: 30,
     quality: 1,
+    exif: true,
   });
   return result.canceled ? [] : result.assets;
 }
@@ -276,9 +278,13 @@ const prepareAsset = async (
   return { uri, name, mime, isVideo };
 };
 
+export type UploadAssetInput = ImagePicker.ImagePickerAsset & {
+  readonly modifiedAt?: number;
+};
+
 export async function uploadAssets(
   channelId: string,
-  assets: readonly ImagePicker.ImagePickerAsset[],
+  assets: readonly UploadAssetInput[],
   options: UploadOptions,
 ): Promise<UploadSummary> {
   const failed: { name: string; reason: string }[] = [];
@@ -307,12 +313,20 @@ export async function uploadAssets(
         throw new Error('Files above 100 MB must be uploaded from the web app.');
       }
       let bytes: Uint8Array = new Uint8Array(await new File(uri).arrayBuffer());
+      const takenAt = resolveMediaTakenAt({
+        bytes,
+        fileName: name,
+        exif: asset.exif as Record<string, unknown> | null | undefined,
+        modifiedAt: asset.modifiedAt,
+      });
 
       if (!isVideo) {
         if (/jpe?g/i.test(mime)) bytes = stripJpegMetadata(bytes);
         else if (/png/i.test(mime)) bytes = stripPngMetadata(bytes);
         else if (/webp/i.test(mime)) bytes = stripWebpMetadata(bytes);
       }
+      // Yield a frame after reading/stripping so UI gestures stay responsive during uploads.
+      await sleep(0);
       report(name, 0.05);
       const originalSize = bytes.byteLength;
 
@@ -339,7 +353,7 @@ export async function uploadAssets(
           width: asset.width ?? 0,
           height: asset.height ?? 0,
           ...(asset.duration ? { duration: Math.round(asset.duration / 1000) } : {}),
-          takenAt: Date.now(),
+          takenAt,
           hasThumb: !isVideo,
           source: 'direct',
           localUri: uri,
@@ -354,7 +368,7 @@ export async function uploadAssets(
           kind: isVideo ? 'video' : 'photo',
           width: asset.width ?? 0,
           height: asset.height ?? 0,
-          takenAt: Date.now(),
+          takenAt,
           size: bytes.byteLength,
           ...(asset.duration ? { duration: Math.round(asset.duration / 1000) } : {}),
           ...(thumb ? { thumbMime: 'image/jpeg' } : {}),
@@ -362,6 +376,7 @@ export async function uploadAssets(
 
         if (thumb) {
           report(name, 0.08);
+          await sleep(0);
           await telegramService.uploadEncrypted({
             channelId,
             bytes: vault.encryptBytes(thumb, channelId),
@@ -370,9 +385,12 @@ export async function uploadAssets(
           });
         }
 
+        await sleep(0);
+        const sealedBody = vault.encryptBytes(bytes, channelId);
+        await sleep(0);
         const messageId = await telegramService.uploadEncrypted({
           channelId,
-          bytes: vault.encryptBytes(bytes, channelId),
+          bytes: sealedBody,
           fileName: `${meta.mid}.bin`,
           caption: vault.encryptMeta(meta, channelId),
           onProgress: (fraction) => report(name, 0.15 + fraction * 0.85),

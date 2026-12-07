@@ -1,43 +1,10 @@
-import { Tabs } from 'expo-router';
-import Feather from '@expo/vector-icons/Feather';
-import { useTheme } from '../../theme';
+import { Slot } from 'expo-router';
+import { LibraryProvider } from '../../state/LibraryProvider';
 
 export default function TabsLayout(): React.JSX.Element {
-  const { palette } = useTheme();
   return (
-    <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarStyle: { display: 'none' },
-        sceneStyle: { backgroundColor: palette.bg },
-        tabBarActiveTintColor: palette.accent,
-        tabBarInactiveTintColor: palette.muted,
-        tabBarLabelStyle: { fontSize: 11, fontWeight: '600' },
-      }}
-    >
-      <Tabs.Screen
-        name="index"
-        options={{
-          title: 'Photos',
-          tabBarIcon: ({ focused, size }) => (
-            <Feather name="image" size={size} color={focused ? palette.accent : palette.muted} />
-          ),
-        }}
-      />
-      <Tabs.Screen
-        name="whatsapp"
-        options={{
-          href: null,
-          title: 'WhatsApp',
-          tabBarIcon: ({ focused, size }) => (
-            <Feather
-              name="message-circle"
-              size={size}
-              color={focused ? palette.accent : palette.muted}
-            />
-          ),
-        }}
-      />
-    </Tabs>
+    <LibraryProvider>
+      <Slot />
+    </LibraryProvider>
   );
 }

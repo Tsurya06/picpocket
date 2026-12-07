@@ -39,6 +39,8 @@ export interface FolderSyncSettings {
   /** Every folder the user asked to back up. */
   readonly folders: readonly FolderRef[];
   readonly autoSync: boolean;
+  readonly instantUpload: boolean;
+  readonly paused: boolean;
   readonly schedule: FolderSchedule;
   readonly weekday: number;
   readonly time: string;
@@ -66,6 +68,7 @@ export interface FolderUploaded {
   readonly kind: FolderFileKind;
   readonly size: number;
   readonly modifiedAt: number;
+  readonly takenAt?: number;
   readonly uri: string;
 }
 

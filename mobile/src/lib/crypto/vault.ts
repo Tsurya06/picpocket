@@ -14,6 +14,7 @@ import {
   sealGcm,
 } from './aes';
 import { concatBytes, fromBase64Url, toBase64Url, utf8ToBytes } from '../encoding';
+import { deriveSealedKeypair, openWithPrivateKey, sealWithPublicKey } from './sealedBox';
 import {
   createRecovery,
   recoverVaultKey,
@@ -26,7 +27,9 @@ import {
 } from './recovery';
 
 export const MAGIC = new Uint8Array([0x54, 0x47, 0x50, 0x31]); // "TGP1"
+export const MAGIC_SEALED = new Uint8Array([0x54, 0x47, 0x50, 0x32]); // "TGP2"
 const META_PREFIX = 'TGP1M:';
+const META_SEALED_PREFIX = 'TGP2M:';
 export type { PassphraseWrap, VaultRecovery };
 
 export interface VaultMetadata {
@@ -63,6 +66,10 @@ export const isVaultMetadata = (value: unknown): value is VaultMetadata => {
 const hasMagic = (bytes: Uint8Array): boolean =>
   MAGIC.every((byte, index) => bytes[index] === byte);
 
+const hasSealedMagic = (bytes: Uint8Array): boolean =>
+  bytes.byteLength >= MAGIC_SEALED.byteLength &&
+  MAGIC_SEALED.every((byte, index) => bytes[index] === byte);
+
 class Vault {
   private vaultKey: Uint8Array | null = null;
   private vaultPassphrase: string | null = null;
@@ -72,10 +79,33 @@ class Vault {
    * to replay the new one, because only that opens the stored wrapper.
    */
   private entryPassphrase: string | null = null;
+  private publicUploadKey: Uint8Array | null = null;
   private readonly channelKeys = new Map<string, Uint8Array>();
 
   get isUnlocked(): boolean {
     return this.vaultKey !== null;
+  }
+
+  get canEncrypt(): boolean {
+    return this.vaultKey !== null || this.publicUploadKey !== null;
+  }
+
+  /** 32-byte X25519 public key for zero-knowledge background uploads. */
+  getPublicUploadKeyB64(): string | null {
+    if (!this.vaultKey) return null;
+    return toBase64Url(deriveSealedKeypair(this.vaultKey).publicKey);
+  }
+
+  /** Arms encrypt-only mode for a background worker without any decryption key. */
+  setPublicUploadKeyB64(pubB64: string): boolean {
+    try {
+      const bytes = fromBase64Url(pubB64);
+      if (bytes.byteLength !== 32) return false;
+      this.publicUploadKey = bytes;
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** The passphrase behind the current key, used to derive other channels' keys. */
@@ -227,12 +257,20 @@ class Vault {
   }
 
   /** Tries the already-unlocked passphrase against a channel's published header. */
-  async syncChannelHeader(channelId: string, saltB64: string, verifierB64: string): Promise<boolean> {
+  async syncChannelHeader(
+    channelId: string,
+    saltB64: string,
+    verifierB64: string,
+    passphraseWrap?: PassphraseWrap,
+  ): Promise<boolean> {
     if (!this.vaultPassphrase) return false;
     try {
       const salt = fromBase64Url(saltB64);
       if (salt.byteLength !== SALT_BYTES) return false;
-      const key = await deriveKey(this.vaultPassphrase, salt);
+      const effective = passphraseWrap
+        ? await unwrapPassphrase(this.vaultPassphrase, passphraseWrap)
+        : this.vaultPassphrase;
+      const key = await deriveKey(effective, salt);
       if (!verifierB64.startsWith(VERIFIER_PREFIX)) return false;
       const plain = openGcm(key, fromBase64Url(verifierB64.slice(VERIFIER_PREFIX.length)));
       if (new TextDecoder().decode(plain) !== VERIFIER_PLAINTEXT) return false;
@@ -248,10 +286,14 @@ class Vault {
     passphrase: string,
     saltB64: string,
     verifierB64: string,
+    passphraseWrap?: PassphraseWrap,
   ): Promise<void> {
     const salt = fromBase64Url(saltB64);
     if (salt.byteLength !== SALT_BYTES) throw new Error('That channel publishes an invalid salt.');
-    const key = await deriveKey(passphrase, salt);
+    const effective = passphraseWrap
+      ? await unwrapPassphrase(passphrase, passphraseWrap)
+      : passphrase;
+    const key = await deriveKey(effective, salt);
     let plain: Uint8Array;
     try {
       plain = openGcm(key, fromBase64Url(verifierB64.slice(VERIFIER_PREFIX.length)));
@@ -265,11 +307,25 @@ class Vault {
   }
 
   encryptBytes(bytes: Uint8Array, channelId?: string): Uint8Array {
-    const sealed = sealGcm(this.keyFor(channelId), bytes);
-    return concatBytes(MAGIC, sealed);
+    if (this.vaultKey) {
+      const sealed = sealGcm(this.keyFor(channelId), bytes);
+      return concatBytes(MAGIC, sealed);
+    }
+    if (this.publicUploadKey) {
+      const sealed = sealWithPublicKey(this.publicUploadKey, bytes);
+      return concatBytes(MAGIC_SEALED, sealed);
+    }
+    throw new Error('Unlock the vault first.');
   }
 
   decryptBytes(payload: Uint8Array, channelId?: string): Uint8Array {
+    if (hasSealedMagic(payload)) {
+      const key = this.requireKey();
+      return openWithPrivateKey(
+        deriveSealedKeypair(key).privateKey,
+        payload.subarray(MAGIC_SEALED.byteLength),
+      );
+    }
     if (payload.byteLength <= MAGIC.byteLength + IV_BYTES || !hasMagic(payload)) {
       throw new Error('This document is not a PicPocket file.');
     }
@@ -299,15 +355,31 @@ class Vault {
 
   encryptMeta(meta: VaultMetadata, channelId?: string): string {
     const plain = utf8ToBytes(JSON.stringify(meta));
-    if (plain.byteLength > 700) throw new Error('Vault metadata is too large for a caption.');
-    const sealed = sealGcm(this.keyFor(channelId), plain);
-    return `${META_PREFIX}${toBase64Url(sealed)}`;
+    if (this.vaultKey) {
+      if (plain.byteLength > 700) throw new Error('Vault metadata is too large for a caption.');
+      const sealed = sealGcm(this.keyFor(channelId), plain);
+      return `${META_PREFIX}${toBase64Url(sealed)}`;
+    }
+    if (this.publicUploadKey) {
+      if (plain.byteLength > 550) throw new Error('Vault metadata is too large for a caption.');
+      const sealed = sealWithPublicKey(this.publicUploadKey, plain);
+      return `${META_SEALED_PREFIX}${toBase64Url(sealed)}`;
+    }
+    throw new Error('Unlock the vault first.');
   }
 
   decryptMeta(caption: string, channelId?: string): VaultMetadata {
-    if (!caption.startsWith(META_PREFIX)) throw new Error('Not a PicPocket metadata caption.');
-    const raw = fromBase64Url(caption.slice(META_PREFIX.length));
-    const plain = openGcm(this.keyFor(channelId), raw);
+    let plain: Uint8Array;
+    if (caption.startsWith(META_SEALED_PREFIX)) {
+      const key = this.requireKey();
+      const raw = fromBase64Url(caption.slice(META_SEALED_PREFIX.length));
+      plain = openWithPrivateKey(deriveSealedKeypair(key).privateKey, raw);
+    } else if (caption.startsWith(META_PREFIX)) {
+      const raw = fromBase64Url(caption.slice(META_PREFIX.length));
+      plain = openGcm(this.keyFor(channelId), raw);
+    } else {
+      throw new Error('Not a PicPocket metadata caption.');
+    }
     const parsed: unknown = JSON.parse(new TextDecoder().decode(plain));
     if (!isVaultMetadata(parsed)) throw new Error('Vault metadata is malformed.');
     return parsed;
@@ -317,6 +389,7 @@ class Vault {
     this.vaultKey = null;
     this.vaultPassphrase = null;
     this.entryPassphrase = null;
+    this.publicUploadKey = null;
     this.channelKeys.clear();
   }
 }

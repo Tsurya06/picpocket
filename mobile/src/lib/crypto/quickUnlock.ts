@@ -13,6 +13,7 @@ import * as SecureStore from 'expo-secure-store';
 const BIOMETRIC_KEY = 'picpocket.vault.biometric';
 const BACKGROUND_KEY = 'picpocket.vault.background';
 const STAY_UNLOCKED_KEY = 'picpocket.vault.stayUnlocked';
+const BG_SESSION_KEY = 'picpocket.bg.session';
 const PROMPT = 'Unlock PicPocket';
 
 export interface BiometricInfo {
@@ -183,6 +184,33 @@ export async function readStayUnlockedRecord(): Promise<QuickUnlockRecord | null
 export async function clearStayUnlockedRecord(): Promise<void> {
   try {
     await SecureStore.deleteItemAsync(STAY_UNLOCKED_KEY);
+  } catch {
+    // Nothing stored.
+  }
+}
+
+/**
+ * Hardware-keystore copy of the Telegram session used only by the headless
+ * background uploader alongside the public-key-only sealed-box encoder.
+ */
+export async function saveBackgroundSession(session: string): Promise<void> {
+  if (!session || !(await secureStoreReady())) return;
+  await SecureStore.setItemAsync(BG_SESSION_KEY, session, {
+    keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
+  });
+}
+
+export async function readBackgroundSession(): Promise<string | null> {
+  try {
+    return (await SecureStore.getItemAsync(BG_SESSION_KEY)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearBackgroundSession(): Promise<void> {
+  try {
+    await SecureStore.deleteItemAsync(BG_SESSION_KEY);
   } catch {
     // Nothing stored.
   }

@@ -1,33 +1,58 @@
 /**
- * Folder sync row on the Photos tab.
+ * Folder sync card on the On Phone tab.
  *
- * One compact line is the whole default state: the folder, and what sync is
- * doing. Everything else (schedule, buttons, notes) only exists while the row
- * is open, so the gallery keeps the screen.
+ * Compact single-line header when collapsed, with an inline Stop action while
+ * syncing. Expanding reveals folder actions and the schedule editor — changes
+ * to Automatic / Daily / Weekly / Time stay as local drafts until saved.
  */
 import { useState, type JSX } from 'react';
-import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import {
+  LayoutAnimation,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import DateTimePicker, {
+  type DateTimePickerEvent,
+} from '@react-native-community/datetimepicker';
 import Feather from '@expo/vector-icons/Feather';
 import { useTheme } from '../theme';
 import { Button, Chip, ProgressBar, Row, Segmented, Toggle } from '../ui';
 import type { FolderSyncController } from '../lib/folders/useFolderSync';
-import { normalizeSyncTime } from '../lib/schedule';
+import type { FolderSchedule } from '../lib/folders/schedule';
 import type { FolderSyncProgress } from '../lib/folders/types';
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+const timeToDate = (hhmm: string): Date => {
+  const [hStr, mStr] = hhmm.split(':');
+  const h = Number(hStr);
+  const m = Number(mStr);
+  const date = new Date();
+  date.setHours(Number.isFinite(h) ? h : 3, Number.isFinite(m) ? m : 0, 0, 0);
+  return date;
+};
+
+const dateToTime = (date: Date): string =>
+  `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+
+const formatTimeLabel = (hhmm: string): string =>
+  timeToDate(hhmm).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+
 const formatBackgroundAt = (at: number | null): string => {
-  if (at === null) return 'Android picks the moment';
+  if (at === null) return 'Scheduled when saved';
   const date = new Date(at);
-  return `${date.toLocaleDateString(undefined, { weekday: 'short' })} ${date.toLocaleTimeString(
+  return `${date.toLocaleDateString(undefined, { weekday: 'short' })} · ${date.toLocaleTimeString(
     undefined,
-    { hour: '2-digit', minute: '2-digit' },
+    { hour: 'numeric', minute: '2-digit' },
   )}`;
 };
 
 const progressText = (progress: FolderSyncProgress): string =>
   progress.phase === 'scanning'
-    ? `Looking for new files · ${progress.done} found`
+    ? `Scanning · ${progress.done} found`
     : `Uploading ${Math.min(progress.done + 1, progress.total)} of ${progress.total}`;
 
 export interface FolderSyncCardProps {
@@ -37,6 +62,7 @@ export interface FolderSyncCardProps {
 export function FolderSyncCard({ controller }: FolderSyncCardProps): JSX.Element {
   const { palette } = useTheme();
   const [open, setOpen] = useState(false);
+  const [timePickerOpen, setTimePickerOpen] = useState(false);
   const {
     settings,
     busy,
@@ -44,27 +70,68 @@ export function FolderSyncCard({ controller }: FolderSyncCardProps): JSX.Element
     progress,
     error,
     notice,
-    diagnostics,
     nextRunAt,
     channelId,
     chooseFolder,
     removeFolder,
     forgetFolder,
-    setAutoSync,
-    setSchedule,
-    setWeekday,
-    setTime,
+    saveSchedule,
     syncNow,
-    checkNow,
     stop,
+    pause,
+    resume,
   } = controller;
 
-  const [timeDraft, setTimeDraft] = useState(settings.time);
-  const [prevTime, setPrevTime] = useState(settings.time);
-  if (prevTime !== settings.time) {
-    setPrevTime(settings.time);
-    setTimeDraft(settings.time);
+  const [draftAuto, setDraftAuto] = useState(settings.autoSync);
+  const [draftSchedule, setDraftSchedule] = useState<FolderSchedule>(settings.schedule);
+  const [draftWeekday, setDraftWeekday] = useState(settings.weekday);
+  const [draftTime, setDraftTime] = useState(settings.time);
+  const [saving, setSaving] = useState(false);
+
+  const [prevSavedKey, setPrevSavedKey] = useState(
+    `${settings.autoSync}|${settings.schedule}|${settings.weekday}|${settings.time}`,
+  );
+  const savedKey = `${settings.autoSync}|${settings.schedule}|${settings.weekday}|${settings.time}`;
+  if (prevSavedKey !== savedKey) {
+    setPrevSavedKey(savedKey);
+    setDraftAuto(settings.autoSync);
+    setDraftSchedule(settings.schedule);
+    setDraftWeekday(settings.weekday);
+    setDraftTime(settings.time);
   }
+
+  const dirty =
+    draftAuto !== settings.autoSync ||
+    draftSchedule !== settings.schedule ||
+    draftWeekday !== settings.weekday ||
+    draftTime !== settings.time;
+
+  const toggleOpen = (): void => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setOpen((value) => !value);
+  };
+
+  const handleTimeChange = (event: DateTimePickerEvent, selected?: Date): void => {
+    if (Platform.OS !== 'ios') setTimePickerOpen(false);
+    if (event.type === 'dismissed' || !selected) return;
+    setDraftTime(dateToTime(selected));
+  };
+
+  const commitSchedule = async (): Promise<void> => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await saveSchedule({
+        autoSync: draftAuto,
+        instantUpload: draftAuto,
+        schedule: draftSchedule,
+        weekday: draftWeekday,
+        time: draftTime,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const progressFraction =
     progress === null
@@ -78,22 +145,29 @@ export function FolderSyncCard({ controller }: FolderSyncCardProps): JSX.Element
   const status = progress
     ? progressText(progress)
     : checking
-      ? 'Checking the folders…'
+      ? 'Checking folders…'
       : folderCount === 0
-        ? 'Back up a folder once'
-        : !settings.autoSync
-          ? 'Off · tap to sync'
-          : 'Automatic · new files upload as you add them';
+        ? 'Pick a folder to back up'
+        : settings.paused
+          ? 'Paused · tap Resume to continue'
+          : !settings.autoSync
+            ? 'Manual backup · tap to configure'
+            : `Auto · ${formatBackgroundAt(nextRunAt)}`;
 
   const note = error ?? (checking ? null : notice ?? settings.lastNote);
 
   return (
-    <View style={[styles.container, { borderColor: palette.border, backgroundColor: palette.surface }]}>
+    <View
+      style={[
+        styles.container,
+        { borderColor: palette.border, backgroundColor: palette.surface },
+      ]}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
         accessibilityLabel={open ? 'Hide folder sync settings' : 'Show folder sync settings'}
-        onPress={() => setOpen((value) => !value)}
+        onPress={toggleOpen}
         style={styles.row}
       >
         <View style={[styles.icon, { backgroundColor: palette.accentSoft }]}>
@@ -115,6 +189,33 @@ export function FolderSyncCard({ controller }: FolderSyncCardProps): JSX.Element
             {status}
           </Text>
         </View>
+        {busy ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Pause sync"
+            hitSlop={8}
+            onPress={(event) => {
+              event.stopPropagation();
+              pause();
+            }}
+            style={[styles.stopPill, { backgroundColor: palette.dangerSoft }]}
+          >
+            <Text style={[styles.stopPillText, { color: palette.danger }]}>Pause</Text>
+          </Pressable>
+        ) : settings.paused && folderCount > 0 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Resume backup"
+            hitSlop={8}
+            onPress={(event) => {
+              event.stopPropagation();
+              resume();
+            }}
+            style={[styles.stopPill, { backgroundColor: palette.accentSoft }]}
+          >
+            <Text style={[styles.stopPillText, { color: palette.accent }]}>Resume</Text>
+          </Pressable>
+        ) : null}
         <Feather name={open ? 'chevron-up' : 'chevron-down'} size={17} color={palette.muted} />
       </Pressable>
 
@@ -143,15 +244,24 @@ export function FolderSyncCard({ controller }: FolderSyncCardProps): JSX.Element
               icon={<Feather name="folder" size={14} color={palette.ink} />}
               onPress={() => void chooseFolder()}
             />
-            {folderCount > 0 ? (
+            {folderCount > 0 && !settings.paused ? (
               <Button
                 label={busy ? 'Syncing…' : 'Sync now'}
                 small
                 busy={busy}
-                disabled={!channelId || checking}
+                disabled={!channelId || checking || busy}
                 onPress={syncNow}
               />
             ) : null}
+            {settings.paused && folderCount > 0 && !busy ? (
+              <Button
+                label="Resume"
+                small
+                disabled={!channelId || checking}
+                onPress={resume}
+              />
+            ) : null}
+            {busy ? <Button label="Pause" small variant="secondary" onPress={pause} /> : null}
             {busy ? <Button label="Stop" small variant="danger" onPress={stop} /> : null}
           </Row>
 
@@ -161,17 +271,20 @@ export function FolderSyncCard({ controller }: FolderSyncCardProps): JSX.Element
             </Text>
           ) : null}
 
-          {folderCount > 1 ? (
+          {folderCount > 0 ? (
             <View style={styles.folderList}>
               {settings.folders.map((folder) => (
-                <View key={folder.uri} style={styles.folderRow}>
+                <View
+                  key={folder.uri}
+                  style={[styles.folderRow, { borderColor: palette.border }]}
+                >
                   <Feather name="folder" size={13} color={palette.muted} />
                   <Text style={[styles.folderName, { color: palette.ink }]} numberOfLines={1}>
                     {folder.name}
                   </Text>
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`Stop backing up ${folder.name}`}
+                    accessibilityLabel={`Remove ${folder.name}`}
                     hitSlop={8}
                     onPress={() => void removeFolder(folder.uri)}
                   >
@@ -183,89 +296,107 @@ export function FolderSyncCard({ controller }: FolderSyncCardProps): JSX.Element
           ) : null}
 
           {folderCount > 0 ? (
-            <>
+            <View style={[styles.scheduleCard, { borderColor: palette.border, backgroundColor: palette.bg }]}>
               <Toggle
-                label="Automatic"
-                description="New files upload while the app is open; the background check below catches the rest."
-                value={settings.autoSync}
-                onValueChange={(next) => void setAutoSync(next)}
+                label="Automatic sync"
+                description="Automatically uploads new files in the background and on your schedule."
+                value={draftAuto}
+                onValueChange={(next) => {
+                  LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+                  setDraftAuto(next);
+                }}
               />
 
-              {settings.autoSync ? (
+              {draftAuto ? (
                 <View style={styles.schedule}>
-                  <Text style={[styles.hint, { color: palette.muted }]}>
-                    Background check · {formatBackgroundAt(nextRunAt)}
-                  </Text>
                   <Segmented
                     options={[
                       { value: 'daily', label: 'Daily' },
                       { value: 'weekly', label: 'Weekly' },
                     ]}
-                    value={settings.schedule}
-                    onChange={(value) => void setSchedule(value)}
+                    value={draftSchedule}
+                    onChange={setDraftSchedule}
                   />
-                  {settings.schedule === 'weekly' ? (
+                  {draftSchedule === 'weekly' ? (
                     <Row>
                       {WEEKDAYS.map((label, index) => (
                         <Chip
                           key={label}
                           label={label}
-                          active={settings.weekday === index}
-                          onPress={() => void setWeekday(index)}
+                          active={draftWeekday === index}
+                          onPress={() => setDraftWeekday(index)}
                         />
                       ))}
                     </Row>
                   ) : null}
-                  <TextInput
-                    style={[styles.timeInput, { color: palette.ink, borderColor: palette.border }]}
-                    value={timeDraft}
-                    onChangeText={setTimeDraft}
-                    onEndEditing={() => void setTime(normalizeSyncTime(timeDraft))}
-                    keyboardType="numbers-and-punctuation"
-                    placeholder="03:00"
-                    placeholderTextColor={palette.muted}
+
+                  <View style={styles.timeRow}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Pick backup time"
+                      onPress={() => setTimePickerOpen(true)}
+                      style={[
+                        styles.timeButton,
+                        { borderColor: palette.border, backgroundColor: palette.surface },
+                      ]}
+                    >
+                      <Feather name="clock" size={14} color={palette.accent} />
+                      <Text style={[styles.timeValue, { color: palette.ink }]}>
+                        {formatTimeLabel(draftTime)}
+                      </Text>
+                      <Feather name="chevron-down" size={14} color={palette.muted} />
+                    </Pressable>
+
+                    <Button
+                      label={saving ? 'Saving…' : dirty ? 'Save schedule' : 'Saved'}
+                      small
+                      busy={saving}
+                      disabled={!dirty || saving}
+                      onPress={() => void commitSchedule()}
+                    />
+                  </View>
+
+                  {timePickerOpen ? (
+                    <DateTimePicker
+                      value={timeToDate(draftTime)}
+                      mode="time"
+                      display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+                      onChange={handleTimeChange}
+                    />
+                  ) : null}
+                </View>
+              ) : dirty ? (
+                <View style={styles.saveRow}>
+                  <Button
+                    label={saving ? 'Saving…' : 'Save'}
+                    small
+                    busy={saving}
+                    disabled={saving}
+                    onPress={() => void commitSchedule()}
                   />
                 </View>
               ) : null}
 
-              <Row>
-                <Button
-                  label={checking ? 'Checking…' : 'Check folders'}
-                  small
-                  variant="ghost"
-                  busy={checking}
-                  disabled={busy}
-                  onPress={checkNow}
-                />
-                <Button
-                  label="Remove all"
-                  small
-                  variant="ghost"
+              {folderCount > 1 ? (
+                <Pressable
+                  accessibilityRole="button"
                   onPress={() => void forgetFolder()}
-                />
-              </Row>
-
-              {notice ? <Text style={[styles.hint, { color: palette.success }]}>{notice}</Text> : null}
-              {error ? <Text style={[styles.hint, { color: palette.danger }]}>{error}</Text> : null}
-              {diagnostics.length > 0 ? (
-                <View style={styles.diagnostics}>
-                  {diagnostics.map((line, index) => (
-                    <Text
-                      key={`${index}-${line}`}
-                      selectable
-                      style={[styles.diagnosticLine, { color: palette.muted }]}
-                    >
-                      {line}
-                    </Text>
-                  ))}
-                </View>
+                  style={styles.clearLink}
+                >
+                  <Text style={[styles.clearLinkText, { color: palette.muted }]}>
+                    Remove all folders
+                  </Text>
+                </Pressable>
               ) : null}
-            </>
+            </View>
           ) : (
             <Text style={[styles.hint, { color: palette.muted }]}>
-              Camera, Download or DCIM — everything in it is encrypted and uploaded once.
+              Camera, Download or DCIM — new photos are encrypted and backed up once.
             </Text>
           )}
+
+          {notice ? <Text style={[styles.hint, { color: palette.success }]}>{notice}</Text> : null}
+          {error ? <Text style={[styles.hint, { color: palette.danger }]}>{error}</Text> : null}
         </View>
       ) : null}
     </View>
@@ -276,30 +407,59 @@ const styles = StyleSheet.create({
   container: {
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 14,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
   },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 40 },
+  row: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 38 },
   icon: { width: 30, height: 30, borderRadius: 9, alignItems: 'center', justifyContent: 'center' },
   copy: { flex: 1, gap: 1 },
   title: { fontSize: 13.5, fontWeight: '600' },
   status: { fontSize: 11.5 },
+  stopPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  stopPillText: { fontSize: 11.5, fontWeight: '600' },
   progress: { marginTop: 6 },
-  inlineNote: { fontSize: 11, lineHeight: 15, marginTop: 2 },
+  inlineNote: { fontSize: 11, lineHeight: 15, marginTop: 4 },
   body: { gap: 10, marginTop: 10 },
-  schedule: { gap: 8 },
-  hint: { fontSize: 11, lineHeight: 16 },
-  diagnostics: { gap: 2 },
   folderList: { gap: 6 },
-  folderRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  folderName: { flex: 1, fontSize: 12.5 },
-  diagnosticLine: { fontSize: 10, lineHeight: 14 },
-  timeInput: {
+  folderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  folderName: { flex: 1, fontSize: 12.5, fontWeight: '500' },
+  scheduleCard: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 12,
+    padding: 10,
+    gap: 10,
+  },
+  schedule: { gap: 10 },
+  timeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  timeButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 15,
-    width: 110,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
   },
+  timeValue: { fontSize: 14, fontWeight: '600' },
+  saveRow: { flexDirection: 'row', justifyContent: 'flex-end' },
+  clearLink: { alignSelf: 'flex-start', paddingVertical: 2 },
+  clearLinkText: { fontSize: 11.5, fontWeight: '500' },
+  hint: { fontSize: 11.5, lineHeight: 16 },
 });

@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "PicPocket",
-    "slug": "picpocket",
+    "slug": "temp",
     "scheme": "picpocket",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -19,7 +19,11 @@
       },
       "predictiveBackGestureEnabled": false,
       "permissions": [
-        "android.permission.RECORD_AUDIO"
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+        "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
       ]
     },
     "web": {
@@ -38,7 +42,9 @@
       "expo-background-task",
       "expo-secure-store",
       "expo-font",
-      "./plugins/withWorkManagerProguard"
+      "./plugins/withWorkManagerProguard",
+      "./plugins/withLeanApk",
+      "@react-native-community/datetimepicker"
     ],
     "extra": {
       "router": {
@@ -47,9 +53,8 @@
         }
       },
       "eas": {
-        "projectId": "51af3d87-d33a-4d0a-b4be-50bbd0f825a2"
+        "projectId": "7a2c6f96-8108-43e3-bcff-76b8f3e05bb9"
       }
-    },
-    "owner": "frequency0"
+    }
   }
 }

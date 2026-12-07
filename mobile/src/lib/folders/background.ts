@@ -9,7 +9,11 @@
  */
 import { getJsonSetting, getSetting } from '../db';
 import { vault, type PassphraseWrap } from '../crypto/vault';
-import { readBackgroundPassphrase } from '../crypto/quickUnlock';
+import {
+  readBackgroundPassphrase,
+  readBackgroundSession,
+  readStayUnlockedRecord,
+} from '../crypto/quickUnlock';
 import { fromBase64, bytesToUtf8 } from '../encoding';
 import { appCredentials } from '../telegram/appCredentials';
 import { telegramService } from '../telegram/service';
@@ -18,11 +22,12 @@ import {
   defineBackgroundTask,
   setBackgroundTaskEnabled,
 } from '../background/worker';
-import { isFolderSyncDue } from './schedule';
+import { isFolderSyncDue, nextScheduledAt } from './schedule';
 import { loadFolderSyncSettings, patchFolderSyncSettings } from './settings';
 import { describeFolderSyncResult } from './describe';
 import { syncFolder } from './sync';
 import type { FolderSyncSettings } from './types';
+import { NativeIge } from '../../../modules/native-ige';
 
 export const FOLDER_SYNC_TASK = 'picpocket-folder-sync';
 
@@ -30,7 +35,9 @@ const channelIdFor = async (): Promise<string | null> => {
   try {
     const channels = await getJsonSetting<{ id?: unknown }[]>('channels');
     const first = Array.isArray(channels) ? channels[0] : null;
-    return first && typeof first.id === 'string' ? first.id : null;
+    if (first && typeof first.id === 'string') return first.id;
+    const single = await getSetting('channel');
+    return single || null;
   } catch {
     return null;
   }
@@ -39,6 +46,7 @@ const channelIdFor = async (): Promise<string | null> => {
 const isDue = (settings: FolderSyncSettings): boolean =>
   isFolderSyncDue({
     autoSync: settings.autoSync,
+    paused: settings.paused,
     schedule: settings.schedule,
     weekday: settings.weekday,
     time: settings.time,
@@ -60,17 +68,46 @@ interface StoredProfile {
 const unlockForBackground = async (): Promise<boolean> => {
   try {
     if (!vault.isUnlocked) {
-      if ((await getSetting('stayUnlocked')) !== '1') return false;
-      const passphrase = await readBackgroundPassphrase();
-      if (!passphrase) return false;
-      const profile = await getJsonSetting<StoredProfile>('vaultProfile');
-      if (!profile?.saltB64 || !profile.verifierB64) return false;
-      await vault.unlock(passphrase, {
-        saltB64: profile.saltB64,
-        verifierB64: profile.verifierB64,
-        ...(profile.passphraseWrap ? { passphraseWrap: profile.passphraseWrap } : {}),
-      });
+      if ((await getSetting('stayUnlocked')) === '1') {
+        const profile = await getJsonSetting<StoredProfile>('vaultProfile');
+        if (profile?.saltB64 && profile?.verifierB64) {
+          const stayRecord = await readStayUnlockedRecord();
+          const restored = stayRecord
+            ? vault.restoreQuickUnlock(stayRecord, profile.verifierB64)
+            : false;
+          if (!restored) {
+            const passphrase = await readBackgroundPassphrase();
+            if (passphrase) {
+              await vault.unlock(passphrase, {
+                saltB64: profile.saltB64,
+                verifierB64: profile.verifierB64,
+                ...(profile.passphraseWrap ? { passphraseWrap: profile.passphraseWrap } : {}),
+              });
+            }
+          }
+        }
+      }
+
+      if (vault.isUnlocked) {
+        if (telegramService.isConnected) return true;
+        const sealed = await getSetting('session');
+        if (!sealed) return false;
+        const session = bytesToUtf8(vault.decryptBytes(fromBase64(sealed)));
+        await telegramService.connectWithSession(appCredentials, session);
+        return true;
+      }
+
+      // Zero-knowledge public-key upload mode: only the 32-byte X25519 public
+      // key is used (no decryption key in memory).
+      const pubB64 = await getSetting('backgroundUploadPubKey');
+      const bgSession = await readBackgroundSession();
+      if (!pubB64 || !bgSession || !vault.setPublicUploadKeyB64(pubB64)) return false;
+      if (!telegramService.isConnected) {
+        await telegramService.connectWithSession(appCredentials, bgSession);
+      }
+      return true;
     }
+
     if (telegramService.isConnected) return true;
     const sealed = await getSetting('session');
     if (!sealed) return false;
@@ -84,14 +121,21 @@ const unlockForBackground = async (): Promise<boolean> => {
 
 async function runFolderBackgroundSync(): Promise<'success' | 'failed'> {
   const settings = await loadFolderSyncSettings();
-  if (settings.folders.length === 0 || !settings.autoSync || !isDue(settings)) return 'success';
+  const mediaTriggered = NativeIge?.consumeMediaTrigger() ?? false;
+  if (NativeIge?.isSyncPaused()) {
+    if (!settings.paused) await patchFolderSyncSettings({ paused: true });
+    return 'success';
+  }
+  if (settings.folders.length === 0 || !settings.autoSync) return 'success';
+  if (!mediaTriggered && !isDue(settings)) return 'success';
+  if (mediaTriggered && settings.paused) return 'success';
 
-  if (!vault.isUnlocked || !telegramService.isConnected) {
+  if (!vault.canEncrypt || !telegramService.isConnected) {
     if (!(await unlockForBackground())) {
       await patchFolderSyncSettings({
         lastBackgroundAt: Date.now(),
         lastNote:
-          'Background check ran while locked — open PicPocket and unlock to upload (or turn on “Stay unlocked on this phone”).',
+          'Background check ran while locked — open PicPocket once so the upload key can be saved.',
       });
       return 'success';
     }
@@ -103,20 +147,64 @@ async function runFolderBackgroundSync(): Promise<'success' | 'failed'> {
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10 * 60 * 1000);
+  NativeIge?.showSyncNotification('Background backup started', 'Checking folders…', 0, 0, false);
   try {
     const result = await syncFolder({
       channelId,
       folders: settings.folders,
       encrypt,
       signal: controller.signal,
+      onProgress: (progress) => {
+        if (NativeIge?.isSyncPaused()) {
+          controller.abort();
+          return;
+        }
+        if (progress.phase === 'uploading' && progress.total > 0) {
+          NativeIge?.showSyncNotification(
+            `Backing up (${Math.min(progress.done + 1, progress.total)}/${progress.total})`,
+            progress.currentName || 'Uploading…',
+            progress.done,
+            progress.total,
+            false,
+          );
+        }
+      },
     });
+    if (NativeIge?.isSyncPaused()) {
+      await patchFolderSyncSettings({
+        paused: true,
+        lastBackgroundAt: Date.now(),
+        lastNote: 'Backup paused from notification.',
+      });
+      return 'success';
+    }
+    NativeIge?.hideSyncNotification();
+    const completedAt = Date.now();
     await patchFolderSyncSettings({
-      lastSyncAt: Date.now(),
-      lastBackgroundAt: Date.now(),
+      lastSyncAt: completedAt,
+      lastBackgroundAt: completedAt,
       lastNote: describeFolderSyncResult(result),
     });
+    if (settings.autoSync && !settings.paused) {
+      NativeIge?.scheduleSyncAt(
+        nextScheduledAt(settings.schedule, settings.weekday, settings.time, completedAt),
+      );
+    }
     return 'success';
   } catch (failure) {
+    if (NativeIge?.isSyncPaused() || controller.signal.aborted) {
+      if (NativeIge?.isSyncPaused()) {
+        await patchFolderSyncSettings({
+          paused: true,
+          lastBackgroundAt: Date.now(),
+          lastNote: 'Backup paused from notification.',
+        });
+      } else {
+        NativeIge?.hideSyncNotification();
+      }
+      return 'success';
+    }
+    NativeIge?.hideSyncNotification();
     await patchFolderSyncSettings({
       lastBackgroundAt: Date.now(),
       lastNote:
@@ -133,8 +221,18 @@ export function defineFolderSyncBackgroundTask(): void {
   defineBackgroundTask(FOLDER_SYNC_TASK, runFolderBackgroundSync);
 }
 
-export async function setFolderSyncBackgroundEnabled(enabled: boolean): Promise<boolean> {
+export async function setFolderSyncBackgroundEnabled(
+  enabled: boolean,
+  _instantUpload = enabled,
+  nextTriggerAtMs?: number,
+): Promise<boolean> {
   defineFolderSyncBackgroundTask();
+  NativeIge?.setMediaObserverEnabled(enabled);
+  if (enabled && typeof nextTriggerAtMs === 'number' && Number.isFinite(nextTriggerAtMs)) {
+    NativeIge?.scheduleSyncAt(nextTriggerAtMs);
+  } else if (!enabled) {
+    NativeIge?.cancelScheduledSync();
+  }
   return setBackgroundTaskEnabled(FOLDER_SYNC_TASK, enabled);
 }
 

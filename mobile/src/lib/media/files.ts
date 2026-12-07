@@ -91,6 +91,27 @@ const thumbExtension = (item: MediaItem): string =>
     ? '.jpg'
     : extensionFor(item.thumbMime ?? 'image/webp');
 
+/** Synchronous cache lookup so ViewerPage paints on frame 0 without a blank flash. */
+export function getCachedThumbnailUri(item: MediaItem): string | null {
+  if (!item.hasThumb) return null;
+  const name = `${thumbnailCacheId(item)}${thumbExtension(item)}`;
+  const ready = readyThumbs.get(name);
+  if (ready) return ready;
+  const cached = new File(cachedDir(Paths.cache, THUMB_DIR), name);
+  if (cached.exists) {
+    readyThumbs.set(name, cached.uri);
+    return cached.uri;
+  }
+  return null;
+}
+
+/** Synchronous cache lookup for already-downloaded originals. */
+export function getCachedOriginalUri(item: MediaItem): OriginalFile | null {
+  const name = `${safeName(item.id)}${extensionFor(item.mimeType)}`;
+  const cached = new File(cachedDir(Paths.cache, ORIGIN_DIR), name);
+  return cached.exists ? { uri: cached.uri, mimeType: item.mimeType } : null;
+}
+
 /** Preview image for one tile, or null when the item has none. */
 export async function loadThumbnailUri(item: MediaItem): Promise<string | null> {
   if (!item.hasThumb) return null;

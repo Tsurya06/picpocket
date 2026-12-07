@@ -4,6 +4,7 @@
  * backup made on either side opens on the other.
  */
 import { gcm } from '@noble/ciphers/aes.js';
+import { nativeOpenGcm, nativeSealGcm } from './nativeCrypto';
 import { pbkdf2Sha256 } from './pbkdf2';
 import { deriveKeyWithWebCrypto } from './pbkdf2WebView';
 
@@ -42,6 +43,8 @@ export async function deriveKey(
 
 /** Returns `iv || ciphertext || tag`, the layout WebCrypto produces. */
 export function sealGcm(key: Uint8Array, plain: Uint8Array, iv = randomBytes(IV_BYTES)): Uint8Array {
+  const native = nativeSealGcm(key, plain, iv);
+  if (native) return native;
   const ciphertext = gcm(key, iv).encrypt(plain);
   const out = new Uint8Array(iv.byteLength + ciphertext.byteLength);
   out.set(iv, 0);
@@ -52,5 +55,8 @@ export function sealGcm(key: Uint8Array, plain: Uint8Array, iv = randomBytes(IV_
 export function openGcm(key: Uint8Array, sealed: Uint8Array): Uint8Array {
   if (sealed.byteLength <= IV_BYTES) throw new Error('Encrypted payload is truncated.');
   const iv = sealed.subarray(0, IV_BYTES);
-  return gcm(key, iv).decrypt(sealed.subarray(IV_BYTES));
+  const body = sealed.subarray(IV_BYTES);
+  const native = nativeOpenGcm(key, iv, body);
+  if (native) return native;
+  return gcm(key, iv).decrypt(body);
 }

@@ -4,6 +4,7 @@ import {
   Animated,
   Pressable,
   StyleSheet,
+  Switch,
   Text,
   View,
   type StyleProp,
@@ -206,6 +207,7 @@ export function Toggle({
   onValueChange: (next: boolean) => void;
 }): JSX.Element {
   const styles = useStyles(createStyles);
+  const { mode, palette } = useTheme();
   return (
     <Pressable
       accessibilityRole="switch"
@@ -217,9 +219,15 @@ export function Toggle({
         <Text style={styles.toggleLabel}>{label}</Text>
         {description ? <Text style={styles.toggleDescription}>{description}</Text> : null}
       </View>
-      <View style={[styles.switchTrack, value && styles.switchTrackOn]}>
-        <View style={[styles.switchThumb, value && styles.switchThumbOn]} />
-      </View>
+      <Switch
+        value={value}
+        onValueChange={onValueChange}
+        trackColor={{
+          false: mode === 'dark' ? 'rgba(255, 255, 255, 0.16)' : '#D4D6DC',
+          true: palette.accent,
+        }}
+        thumbColor="#FFFFFF"
+      />
     </Pressable>
   );
 }
@@ -328,8 +336,6 @@ const createStyles = (colors: Palette) =>
       borderRadius: radius.lg,
       padding: space(5),
       gap: space(2),
-      borderWidth: StyleSheet.hairlineWidth,
-      borderColor: colors.border,
       marginBottom: space(3),
     },
     cardIcon: {

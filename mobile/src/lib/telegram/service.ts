@@ -7,6 +7,7 @@
 import { InputMedia, MemoryStorage } from '@mtcute/core';
 import { TelegramClient } from '@mtcute/core/client.js';
 import { Platform } from 'react-native';
+import { File, Paths } from 'expo-file-system';
 import type { Chat, Message } from '@mtcute/core';
 import { cryptoProvider } from './cryptoProvider';
 import { RnWebSocketTransport } from './transport';
@@ -19,7 +20,12 @@ import {
   parseBundleIndexCaption,
   parseThumbCaption,
 } from './captions';
-import { channelHeaderCaption, parseChannelHeader, type ChannelHeader } from './channelHeader';
+import {
+  channelDescriptionCaption,
+  channelHeaderCaption,
+  parseChannelHeader,
+  type ChannelHeader,
+} from './channelHeader';
 import { describeFloodWait } from './floodWait';
 import {
   LIBRARY_SYNC_PREFIX,
@@ -176,6 +182,26 @@ class TelegramService {
 
   get currentAccount(): TelegramAccount | null {
     return this.account;
+  }
+
+  /** Downloads and caches the signed-in user's small Telegram profile picture. */
+  async getMyAvatarUri(): Promise<string | null> {
+    const client = this.client;
+    if (!client) return null;
+    try {
+      const me = await client.getMe();
+      const photo = me.photo;
+      if (!photo) return null;
+      const fileName = `tg-avatar-${me.id}.jpg`;
+      const target = new File(Paths.cache, fileName);
+      if (target.exists) return target.uri;
+      const bytes = await withFloodWait(() => client.downloadAsBuffer(photo.small));
+      target.create({ intermediates: true, overwrite: true });
+      await target.write(bytes);
+      return target.uri;
+    } catch {
+      return null;
+    }
   }
 
   private requireClient(): TelegramClient {
@@ -538,23 +564,110 @@ class TelegramService {
   }
 
   /**
-   * Every distinct header in a channel. A channel can carry several when
-   * different vaults wrote to it, and each one is worth trying.
+   * O(1) header lookup: reads the channel's pinned message and description
+   * without scanning message history.
+   */
+  async getChannelFastHeaders(channelId: string): Promise<{
+    headers: { messageId: number; header: ChannelHeader }[];
+    pinnedHeader: ChannelHeader | null;
+    bioHeader: ChannelHeader | null;
+    pinnedMessageId: number | null;
+  }> {
+    const client = this.requireClient();
+    const chat = await this.resolveChat(channelId);
+    const full = await withFloodWait(() => client.getFullChat(chat.inputPeer)).catch(() => null);
+    if (!full) {
+      return { headers: [], pinnedHeader: null, bioHeader: null, pinnedMessageId: null };
+    }
+
+    const bioHeader = parseChannelHeader(full.bio);
+    const pinnedMessageId = full.pinnedMsgId ?? null;
+    let pinnedHeader: ChannelHeader | null = null;
+    if (pinnedMessageId !== null) {
+      const [pinned] = await withFloodWait(() =>
+        client.getMessages(chat.inputPeer, [pinnedMessageId]),
+      ).catch(() => [null]);
+      pinnedHeader = parseChannelHeader(pinned?.text);
+    }
+
+    const seen = new Set<string>();
+    const headers: { messageId: number; header: ChannelHeader }[] = [];
+    if (pinnedHeader && pinnedMessageId !== null) {
+      seen.add(`${pinnedHeader.saltB64}:${pinnedHeader.verifierB64}`);
+      headers.push({ messageId: pinnedMessageId, header: pinnedHeader });
+    }
+    if (bioHeader) {
+      const key = `${bioHeader.saltB64}:${bioHeader.verifierB64}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        headers.push({ messageId: 0, header: bioHeader });
+      }
+    }
+
+    return { headers, pinnedHeader, bioHeader, pinnedMessageId };
+  }
+
+  /**
+   * Every distinct header in a channel. Checks O(1) pinned + description first,
+   * then searches history when needed.
    */
   async findChannelHeaders(
     channelId: string,
     limit = 200,
   ): Promise<{ messageId: number; header: ChannelHeader }[]> {
-    const messages = await this.getHistory(channelId, limit);
+    const chat = await this.resolveChat(channelId);
+    const [fast, searched, history] = await Promise.all([
+      this.getChannelFastHeaders(channelId).catch(() => ({
+        headers: [],
+        pinnedHeader: null,
+        bioHeader: null,
+        pinnedMessageId: null,
+      })),
+      withFloodWait(() =>
+        this.requireClient().searchMessages({
+          chatId: chat.inputPeer,
+          query: CHANNEL_HEADER_PREFIX.replace(/:$/, ''),
+          limit: 50,
+        }),
+      ).catch(() => []),
+      this.getHistory(channelId, limit).catch(() => []),
+    ]);
     const seen = new Set<string>();
     const headers: { messageId: number; header: ChannelHeader }[] = [];
-    for (const message of messages) {
+    for (const entry of fast.headers) {
+      const key = `${entry.header.saltB64}:${entry.header.verifierB64}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      headers.push(entry);
+    }
+    for (const message of [...searched, ...history]) {
       const header = parseChannelHeader(message.text);
       if (!header) continue;
       const key = `${header.saltB64}:${header.verifierB64}`;
       if (seen.has(key)) continue;
       seen.add(key);
       headers.push({ messageId: message.id, header });
+    }
+    return headers;
+  }
+
+  /** Every distinct vault header across the account, used after a reinstall. */
+  async findAllVaultHeaders(): Promise<ChannelHeader[]> {
+    const results = await withFloodWait(() =>
+      this.requireClient().searchGlobal({
+        query: CHANNEL_HEADER_PREFIX.replace(/:$/, ''),
+        limit: 50,
+      }),
+    );
+    const seen = new Set<string>();
+    const headers: ChannelHeader[] = [];
+    for (const message of results) {
+      const header = parseChannelHeader(message.text);
+      if (!header) continue;
+      const key = `${header.saltB64}:${header.verifierB64}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      headers.push(header);
     }
     return headers;
   }
@@ -578,11 +691,87 @@ class TelegramService {
   }
 
   async publishChannelHeader(channelId: string, header: ChannelHeader): Promise<number> {
+    const client = this.requireClient();
     const chat = await this.resolveChat(channelId);
     const message = await withFloodWait(() =>
-      this.requireClient().sendText(chat.inputPeer, channelHeaderCaption(header)),
+      client.sendText(chat.inputPeer, channelHeaderCaption(header)),
     );
+    await withFloodWait(() =>
+      client.pinMessage({ chatId: chat.inputPeer, message: message.id, notify: false }),
+    ).catch(() => undefined);
+    await this.syncChannelDescription(channelId, header).catch(() => undefined);
     return message.id;
+  }
+
+  /**
+   * Mirrors the header into the channel's About/Description (if not already
+   * present) so clearing chat messages does not lose the vault key.
+   */
+  async syncChannelDescription(channelId: string, header: ChannelHeader): Promise<void> {
+    const client = this.requireClient();
+    const chat = await this.resolveChat(channelId);
+    const full = await withFloodWait(() => client.getFullChat(chat.inputPeer)).catch(() => null);
+    const existing = parseChannelHeader(full?.bio);
+    if (
+      existing &&
+      existing.saltB64 === header.saltB64 &&
+      existing.verifierB64 === header.verifierB64
+    ) {
+      return;
+    }
+    await withFloodWait(() =>
+      client.setChatDescription(chat.inputPeer, channelDescriptionCaption(header)),
+    );
+  }
+
+  /**
+   * Silently repairs missing pinned message or channel description when an
+   * unlocked device detects that one copy was deleted.
+   */
+  async healChannelHeader(
+    channelId: string,
+    header: ChannelHeader,
+    existingMessageId?: number,
+  ): Promise<void> {
+    const client = this.requireClient();
+    const chat = await this.resolveChat(channelId);
+    const fast = await this.getChannelFastHeaders(channelId).catch(() => null);
+    if (!fast) return;
+
+    const matches = (candidate: ChannelHeader | null): boolean =>
+      Boolean(
+        candidate &&
+          candidate.saltB64 === header.saltB64 &&
+          candidate.verifierB64 === header.verifierB64,
+      );
+
+    if (!matches(fast.pinnedHeader)) {
+      if (existingMessageId && existingMessageId > 0) {
+        await withFloodWait(() =>
+          client.pinMessage({ chatId: chat.inputPeer, message: existingMessageId, notify: false }),
+        ).catch(async () => {
+          const msg = await withFloodWait(() =>
+            client.sendText(chat.inputPeer, channelHeaderCaption(header)),
+          );
+          await withFloodWait(() =>
+            client.pinMessage({ chatId: chat.inputPeer, message: msg.id, notify: false }),
+          ).catch(() => undefined);
+        });
+      } else {
+        const msg = await withFloodWait(() =>
+          client.sendText(chat.inputPeer, channelHeaderCaption(header)),
+        );
+        await withFloodWait(() =>
+          client.pinMessage({ chatId: chat.inputPeer, message: msg.id, notify: false }),
+        ).catch(() => undefined);
+      }
+    }
+
+    if (!matches(fast.bioHeader)) {
+      await withFloodWait(() =>
+        client.setChatDescription(chat.inputPeer, channelDescriptionCaption(header)),
+      ).catch(() => undefined);
+    }
   }
 
   /** Newest library selection published by any signed-in device. */

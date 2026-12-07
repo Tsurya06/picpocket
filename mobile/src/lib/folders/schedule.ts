@@ -8,6 +8,7 @@ export type FolderSchedule = 'daily' | 'weekly';
 
 export interface FolderScheduleState {
   readonly autoSync: boolean;
+  readonly paused?: boolean;
   readonly schedule: FolderSchedule;
   /** 0 = Sunday … 6 = Saturday, only used by the weekly schedule. */
   readonly weekday: number;
@@ -56,7 +57,7 @@ export function nextScheduledAt(
 }
 
 export function isFolderSyncDue(state: FolderScheduleState, now = Date.now()): boolean {
-  if (!state.autoSync) return false;
+  if (!state.autoSync || state.paused) return false;
   const scheduled = lastScheduledAt(state.schedule, state.weekday, state.time, now);
   if (now < scheduled) return false;
   if (scheduled < (state.autoSyncSince ?? 0)) return false;

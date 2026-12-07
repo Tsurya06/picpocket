@@ -4,6 +4,7 @@ import {
   Database,
   FolderLock,
   FolderSync,
+  Gauge,
   HardDrive,
   LogOut,
   Moon,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { TelegramAccount, ThemeMode, VaultProfile } from '../types/media';
 import type { FolderSyncApi } from '../hooks/useFolderSync';
+import type { UploadPacing } from '../services/telegram/pacing';
 import { formatBytes, formatFullDate, formatSpeed } from '../lib/format';
 import { clearAllMediaCache, getCacheStats } from '../services/cache/db';
 import { Button } from './ui/Button';
@@ -31,6 +33,8 @@ export interface SettingsModalProps {
   readonly onToggleTheme: () => void;
   readonly encryptUploads: boolean;
   readonly onToggleEncrypt: (value: boolean) => void;
+  readonly uploadPacing: UploadPacing;
+  readonly onChangeUploadPacing: (value: UploadPacing) => void;
   readonly folderSync: FolderSyncApi;
   readonly onBrowseFolder: () => void;
   readonly onManageChannels: () => void;
@@ -38,6 +42,12 @@ export interface SettingsModalProps {
   readonly onReset: () => void;
   readonly onReload: () => void;
 }
+
+const PACING_OPTIONS: readonly { value: UploadPacing; label: string }[] = [
+  { value: 'safe', label: 'Safe' },
+  { value: 'balanced', label: 'Balanced' },
+  { value: 'fast', label: 'Fast' },
+];
 
 export function SettingsModal({
   open,
@@ -49,6 +59,8 @@ export function SettingsModal({
   onToggleTheme,
   encryptUploads,
   onToggleEncrypt,
+  uploadPacing,
+  onChangeUploadPacing,
   folderSync,
   onBrowseFolder,
   onManageChannels,
@@ -169,6 +181,35 @@ export function SettingsModal({
                 }`}
               />
             </button>
+          </div>
+
+          {/* Upload speed */}
+          <div className="border-b border-line p-4">
+            <p className="flex items-center gap-2 text-sm font-medium text-ink">
+              <Gauge size={15} className="text-accent" /> Upload speed
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-muted">
+              Telegram limits how fast one account may post. Safe waits 6–12 seconds between
+              writes. Fast waits about a second and relies on Telegram&rsquo;s own flood-wait
+              pause when it asks for one.
+            </p>
+            <div className="mt-3 grid grid-cols-3 gap-1 rounded-xl bg-surface/60 p-1">
+              {PACING_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={uploadPacing === option.value}
+                  onClick={() => onChangeUploadPacing(option.value)}
+                  className={`rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
+                    uploadPacing === option.value
+                      ? 'bg-accent text-white'
+                      : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Folder sync */}

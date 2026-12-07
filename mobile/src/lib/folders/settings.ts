@@ -8,6 +8,8 @@ export const FOLDER_SYNC_KEY = 'folderSync';
 export const DEFAULT_FOLDER_SYNC_SETTINGS: FolderSyncSettings = {
   folders: [],
   autoSync: false,
+  instantUpload: false,
+  paused: false,
   schedule: 'daily',
   weekday: 0,
   time: DEFAULT_SYNC_TIME,
@@ -46,6 +48,8 @@ export async function loadFolderSyncSettings(): Promise<FolderSyncSettings> {
   return {
     folders,
     autoSync: saved?.autoSync === true,
+    instantUpload: saved?.instantUpload === true,
+    paused: saved?.paused === true,
     schedule: normalizeSchedule(saved?.schedule),
     weekday:
       typeof saved?.weekday === 'number' && saved.weekday >= 0 && saved.weekday <= 6

@@ -22,7 +22,7 @@ import {
   View,
 } from 'react-native';
 import Feather from '@expo/vector-icons/Feather';
-import { radius, space, useStyles, useTheme, type Palette } from '../theme';
+import { space, useStyles, useTheme, type Palette } from '../theme';
 import { GALLERY_GAP } from '../lib/media/grouping';
 import { useGridZoom } from '../lib/media/useGridZoom';
 import { Button } from '../ui';
@@ -33,15 +33,11 @@ interface Props {
   readonly loading: boolean;
   readonly error: string | null;
   readonly uploadingId: string | null;
-  readonly pending: number;
   readonly hasFolders: boolean;
   readonly hasChannel: boolean;
-  readonly busy: boolean;
   readonly onRefresh: () => void;
   readonly onUpload: (photo: LocalPhoto) => void;
   readonly onPreview: (photo: LocalPhoto) => void;
-  readonly onUploadAll: () => void;
-  readonly onStop: () => void;
   readonly onAddFolder: () => void;
 }
 
@@ -122,21 +118,23 @@ export function LocalPhotosGrid({
   loading,
   error,
   uploadingId,
-  pending,
   hasFolders,
   hasChannel,
-  busy,
   onRefresh,
   onUpload,
   onPreview,
-  onUploadAll,
-  onStop,
   onAddFolder,
 }: Props): JSX.Element {
   const styles = useStyles(createStyles);
   const { palette } = useTheme();
 
   const [columns, setColumns] = useState(3);
+  const [pulling, setPulling] = useState(false);
+  const [prevLoading, setPrevLoading] = useState(loading);
+  if (prevLoading !== loading) {
+    setPrevLoading(loading);
+    if (!loading && pulling) setPulling(false);
+  }
   const columnsRef = useRef(columns);
   const listRef = useRef<FlatList<Row>>(null);
   /** The layout swap that follows the snap animation, applied in one frame. */
@@ -190,30 +188,11 @@ export function LocalPhotosGrid({
     return out;
   }, [columns, items]);
 
-  const header = (
+  const header = error ? (
     <View style={styles.header}>
-      <View style={styles.summaryRow}>
-        <Text style={styles.summary} numberOfLines={1}>
-          {loading && items.length === 0
-            ? 'Reading the folders…'
-            : !hasFolders
-              ? 'No folder yet'
-              : !hasChannel
-                ? `${items.length} on this phone · pick a channel to upload`
-                : `${items.length} photo${items.length === 1 ? '' : 's'} · ${pending} to upload`}
-        </Text>
-        {pending > 0 ? (
-          <Button
-            label={busy ? 'Stop' : `Upload all`}
-            small
-            variant={busy ? 'secondary' : 'primary'}
-            onPress={busy ? onStop : onUploadAll}
-          />
-        ) : null}
-      </View>
-      {error ? <Text style={styles.error}>{error}</Text> : null}
+      <Text style={styles.error}>{error}</Text>
     </View>
-  );
+  ) : undefined;
 
   const {
     hostRef: zoomHostRef,
@@ -248,11 +227,12 @@ export function LocalPhotosGrid({
         onScroll={zoomOnScroll}
         scrollEventThrottle={16}
         refreshControl={
-          // Tiles stream in while the folder is read, so the spinner only shows
-          // when there is nothing on screen yet.
           <RefreshControl
-            refreshing={loading && items.length === 0}
-            onRefresh={onRefresh}
+            refreshing={pulling || (loading && items.length === 0)}
+            onRefresh={() => {
+              setPulling(true);
+              onRefresh();
+            }}
             tintColor={palette.accent}
           />
         }
@@ -309,21 +289,15 @@ const createStyles = (colors: Palette) =>
   StyleSheet.create({
     list: { flex: 1 },
     listFill: { flex: 1 },
-    // Same left and right inset as the vault grid, so switching tabs does not
-    // shift the photos sideways.
-    content: { paddingHorizontal: space(4), paddingBottom: space(16), flexGrow: 1 },
-    // Every tile is `flex: 1` with a square ratio, so a row is always exactly
-    // the list width and the gaps never drift, whatever the column count.
+    content: { paddingBottom: 104, flexGrow: 1 },
     row: { flexDirection: 'row', gap: GAP, marginBottom: GAP },
-    header: { paddingTop: space(2), paddingBottom: space(2), gap: space(2) },
-    summaryRow: { flexDirection: 'row', alignItems: 'center', gap: space(2) },
-    summary: { flex: 1, fontSize: 13, color: colors.muted },
+    header: { paddingHorizontal: space(4), paddingTop: space(1), paddingBottom: space(2) },
     error: { fontSize: 12, color: colors.danger },
     filler: { flex: 1 },
     tile: {
       flex: 1,
       aspectRatio: 1,
-      borderRadius: radius.sm,
+      borderRadius: 1,
       overflow: 'hidden',
       backgroundColor: colors.elevated,
     },

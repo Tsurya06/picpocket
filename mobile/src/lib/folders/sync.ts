@@ -8,10 +8,10 @@
  * mode.
  */
 import { Directory } from 'expo-file-system';
-import type { ImagePickerAsset } from 'expo-image-picker';
 import { vault, type VaultMetadata } from '../crypto/vault';
 import { listFolderFiles, putFolderFile } from '../db';
-import { uploadAssets } from '../media/upload';
+import { uploadAssets, type UploadAssetInput } from '../media/upload';
+import { resolveMediaTakenAt } from '../media/exifDate';
 import { telegramService } from '../telegram/service';
 import { readFileFacts, scanFolder } from './scan';
 import type {
@@ -73,8 +73,8 @@ async function uploadPhotoOrVideo(
   entry: FolderFile,
   options: OneFolderOptions,
   onFraction: (fraction: number) => void,
-): Promise<number> {
-  const asset: ImagePickerAsset = {
+): Promise<{ messageId: number; takenAt: number }> {
+  const asset: UploadAssetInput = {
     uri: entry.file.uri,
     width: 0,
     height: 0,
@@ -82,6 +82,7 @@ async function uploadPhotoOrVideo(
     fileName: entry.name,
     fileSize: entry.size,
     mimeType: entry.mime,
+    modifiedAt: entry.modifiedAt,
   };
   const summary = await uploadAssets(options.channelId, [asset], {
     encrypt: options.encrypt,
@@ -91,20 +92,27 @@ async function uploadPhotoOrVideo(
   if (summary.uploaded === 0) {
     throw new Error(summary.failed[0]?.reason ?? 'Upload failed.');
   }
-  // The message id is what lets a later deletion drop this row from the index.
-  return summary.messageIds[0] ?? 0;
+  return {
+    messageId: summary.messageIds[0] ?? 0,
+    takenAt: summary.uploadedItems[0]?.takenAt ?? (entry.modifiedAt || Date.now()),
+  };
 }
 
 async function uploadDocument(
   entry: FolderFile,
   options: OneFolderOptions,
   onFraction: (fraction: number) => void,
-): Promise<number> {
+): Promise<{ messageId: number; takenAt: number }> {
   if (!telegramService.isConnected) throw new Error('Telegram is not connected. Unlock PicPocket first.');
   const bytes = new Uint8Array(await entry.file.arrayBuffer());
+  const takenAt = resolveMediaTakenAt({
+    bytes,
+    fileName: entry.name,
+    modifiedAt: entry.modifiedAt,
+  });
   onFraction(0.05);
   if (!options.encrypt) {
-    return telegramService.uploadDirect({
+    const messageId = await telegramService.uploadDirect({
       channelId: options.channelId,
       bytes,
       fileName: entry.name,
@@ -113,6 +121,7 @@ async function uploadDocument(
       ...(options.signal ? { signal: options.signal } : {}),
       onProgress: (fraction) => onFraction(0.05 + fraction * 0.95),
     });
+    return { messageId, takenAt };
   }
   const meta: VaultMetadata = {
     v: 1,
@@ -122,10 +131,10 @@ async function uploadDocument(
     kind: 'file',
     width: 0,
     height: 0,
-    takenAt: entry.modifiedAt || Date.now(),
+    takenAt,
     size: bytes.byteLength,
   };
-  return telegramService.uploadEncrypted({
+  const messageId = await telegramService.uploadEncrypted({
     channelId: options.channelId,
     bytes: vault.encryptBytes(bytes, options.channelId),
     fileName: `${meta.mid}.bin`,
@@ -133,6 +142,7 @@ async function uploadDocument(
     ...(options.signal ? { signal: options.signal } : {}),
     onProgress: (fraction) => onFraction(0.05 + fraction * 0.95),
   });
+  return { messageId, takenAt };
 }
 
 async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResult> {
@@ -199,7 +209,7 @@ async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResul
     reportFile(0);
 
     try {
-      const messageId =
+      const { messageId, takenAt } =
         entry.kind === 'file'
           ? await uploadDocument(entry, options, reportFile)
           : await uploadPhotoOrVideo(entry, options, reportFile);
@@ -222,6 +232,7 @@ async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResul
           kind: entry.kind,
           size: entry.size,
           modifiedAt: entry.modifiedAt,
+          takenAt,
           uri: entry.file.uri,
         });
       }
@@ -328,7 +339,7 @@ export async function uploadFolderFile(options: {
   readonly encrypt: boolean;
   readonly signal?: AbortSignal;
   readonly onFraction?: (fraction: number) => void;
-}): Promise<number> {
+}): Promise<{ messageId: number; takenAt: number }> {
   const onFraction = options.onFraction ?? ((): void => undefined);
   // Let the frame that started this upload paint before any heavy work: the
   // grid stayed frozen for a beat when a tap went straight into encryption.
@@ -346,7 +357,7 @@ export async function uploadFolderFile(options: {
           signature: `${facts.size}:${facts.modifiedAt}`,
         }
       : options.file;
-  const messageId =
+  const { messageId, takenAt } =
     file.kind === 'file'
       ? await uploadDocument(file, options, onFraction)
       : await uploadPhotoOrVideo(file, options, onFraction);
@@ -359,5 +370,5 @@ export async function uploadFolderFile(options: {
     ...(messageId > 0 ? { messageId } : {}),
     uploadedAt: Date.now(),
   });
-  return messageId;
+  return { messageId, takenAt };
 }

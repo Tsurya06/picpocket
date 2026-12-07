@@ -294,17 +294,32 @@ export function usePhotoTimeline(options: {
     [CACHE_LIMIT, commitItems, ids, scheduleCacheWrite],
   );
 
-  return {
-    items,
-    loading,
-    loadingMore,
-    error,
-    hasMore,
-    skipped,
-    loadMore,
-    reload,
-    removeItems,
-    updateItems,
-    insertItems,
-  };
+  return useMemo(
+    () => ({
+      items,
+      loading,
+      loadingMore,
+      error,
+      hasMore,
+      skipped,
+      loadMore,
+      reload,
+      removeItems,
+      updateItems,
+      insertItems,
+    }),
+    [
+      error,
+      hasMore,
+      insertItems,
+      items,
+      loadMore,
+      loading,
+      loadingMore,
+      reload,
+      removeItems,
+      skipped,
+      updateItems,
+    ],
+  );
 }

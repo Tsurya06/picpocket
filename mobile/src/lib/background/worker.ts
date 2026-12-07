@@ -64,9 +64,9 @@ export async function setBackgroundTaskEnabled(name: string, enabled: boolean): 
       await modules.BackgroundTask.unregisterTaskAsync(name);
       return true;
     }
-    // The real schedule (time / weekday) is checked inside the worker; this is
-    // only how often Android is allowed to wake it.
-    await modules.BackgroundTask.registerTaskAsync(name, { minimumInterval: 60 });
+    // The real schedule (time / weekday) is checked inside the worker; 15 min is
+    // Android's minimum periodic fallback alongside the exact AlarmManager wake-up.
+    await modules.BackgroundTask.registerTaskAsync(name, { minimumInterval: 15 });
     return true;
   } catch {
     return false;

@@ -19,7 +19,7 @@ export interface MonthGroup {
   readonly days: readonly DayGroup[];
 }
 
-export const GALLERY_GAP = 4;
+export const GALLERY_GAP = 2;
 const MONTH_ROW = 56;
 const DAY_ROW = 34;
 const MIN_ASPECT = 0.5;

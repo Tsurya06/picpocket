@@ -42,6 +42,11 @@ import { ChannelSelectorModal } from './components/ChannelSelectorModal';
 import { ChannelPickerModal } from './components/ChannelPickerModal';
 import { ChannelVaultBanner } from './components/ChannelVaultBanner';
 import { SettingsModal } from './components/SettingsModal';
+import {
+  getUploadPacing,
+  setUploadPacing,
+  type UploadPacing,
+} from './services/telegram/pacing';
 import { FolderBrowserModal } from './components/FolderBrowserModal';
 import { UploadPill } from './components/UploadPill';
 import { Button } from './components/ui/Button';
@@ -120,6 +125,7 @@ export default function App() {
   const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
   const [encryptUploads, setEncryptUploads] = useState(readEncryptPreference);
+  const [uploadPacing, setUploadPacingState] = useState<UploadPacing>(getUploadPacing);
   const [dragging, setDragging] = useState(false);
   const [view, setView] = useState<AppView>('photos');
   const [whatsappMounted, setWhatsappMounted] = useState(false);
@@ -319,6 +325,11 @@ export default function App() {
     } catch {
       // Preference persistence is optional.
     }
+  }, []);
+
+  const changeUploadPacing = useCallback((value: UploadPacing) => {
+    setUploadPacingState(value);
+    setUploadPacing(value);
   }, []);
 
   const handleFiles = useCallback(
@@ -993,6 +1004,8 @@ export default function App() {
         onToggleTheme={toggleTheme}
         encryptUploads={encryptUploads}
         onToggleEncrypt={toggleEncrypt}
+        uploadPacing={uploadPacing}
+        onChangeUploadPacing={changeUploadPacing}
         folderSync={folderSync}
         onBrowseFolder={() => {
           setSettingsOpen(false);

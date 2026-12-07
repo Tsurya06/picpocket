@@ -13,16 +13,59 @@ export interface ChannelHeader {
   readonly passphraseWrap?: unknown;
 }
 
-export const channelHeaderCaption = (header: ChannelHeader): string =>
+export const CHANNEL_HEADER_WARNING =
+  '🔐 PicPocket Vault Key — DO NOT DELETE\n' +
+  'This is your PicPocket photo-unlock key. Deleting it may prevent older encrypted photos from opening.';
+
+export const CHANNEL_DESCRIPTION_WARNING =
+  '🔐 PicPocket Vault Key — DO NOT DELETE. Needed to unlock your encrypted photos.';
+
+const CHANNEL_DESCRIPTION_SHORT_WARNING = '🔐 DO NOT DELETE (PicPocket Key)';
+const TELEGRAM_DESCRIPTION_MAX = 255;
+
+const encodeHeaderToken = (header: ChannelHeader): string =>
   `${CHANNEL_HEADER_PREFIX}${toBase64Url(utf8ToBytes(JSON.stringify(header)))}`;
+
+export const channelHeaderCaption = (header: ChannelHeader): string =>
+  `${CHANNEL_HEADER_WARNING}\n\n${encodeHeaderToken(header)}`;
+
+/**
+ * Telegram caps channel descriptions at 255 characters. If the full header
+ * (with recovery / passphraseWrap) does not fit, store the compact core
+ * (salt + verifier) so the channel still unlocks even if messages are deleted.
+ */
+export const channelDescriptionCaption = (header: ChannelHeader): string => {
+  const fullToken = encodeHeaderToken(header);
+  const fullWithWarning = `${CHANNEL_DESCRIPTION_WARNING}\n${fullToken}`;
+  if (fullWithWarning.length <= TELEGRAM_DESCRIPTION_MAX) return fullWithWarning;
+
+  const compactToken = encodeHeaderToken({
+    v: 1,
+    saltB64: header.saltB64,
+    verifierB64: header.verifierB64,
+  });
+  const compactWithWarning = `${CHANNEL_DESCRIPTION_WARNING}\n${compactToken}`;
+  if (compactWithWarning.length <= TELEGRAM_DESCRIPTION_MAX) return compactWithWarning;
+
+  const shortWithWarning = `${CHANNEL_DESCRIPTION_SHORT_WARNING}\n${compactToken}`;
+  if (shortWithWarning.length <= TELEGRAM_DESCRIPTION_MAX) return shortWithWarning;
+
+  return compactToken.slice(0, TELEGRAM_DESCRIPTION_MAX);
+};
 
 export const parseChannelHeader = (
   caption: string | null | undefined,
 ): ChannelHeader | null => {
-  if (typeof caption !== 'string' || !caption.startsWith(CHANNEL_HEADER_PREFIX)) return null;
+  if (typeof caption !== 'string') return null;
+  const prefixIndex = caption.indexOf(CHANNEL_HEADER_PREFIX);
+  if (prefixIndex === -1) return null;
+  const match = /^[A-Za-z0-9_-]+/.exec(
+    caption.slice(prefixIndex + CHANNEL_HEADER_PREFIX.length),
+  );
+  if (!match) return null;
   try {
     const parsed: unknown = JSON.parse(
-      new TextDecoder().decode(fromBase64Url(caption.slice(CHANNEL_HEADER_PREFIX.length))),
+      new TextDecoder().decode(fromBase64Url(match[0])),
     );
     if (typeof parsed !== 'object' || parsed === null) return null;
     const candidate = parsed as Record<string, unknown>;

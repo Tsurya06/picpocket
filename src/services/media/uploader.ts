@@ -83,27 +83,6 @@ const report = (
   onProgress?.(Math.min(1, Math.max(0, value)), uploadedBytes);
 };
 
-const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
-  new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Upload cancelled.', 'AbortError'));
-      return;
-    }
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, Math.max(0, ms));
-    const onAbort = (): void => {
-      cleanup();
-      reject(new DOMException('Upload cancelled.', 'AbortError'));
-    };
-    const cleanup = (): void => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-
 const HEIC_NAME = /\.(?:heic|heif)$/i;
 
 const buildMeta = (
@@ -396,10 +375,6 @@ export async function uploadBatch(options: BatchUploadOptions): Promise<BatchUpl
             });
             results[index] = { file, outcome };
             index += 1;
-
-            if (index < files.length) {
-              await sleep(5000 + Math.random() * 5000, signal);
-            }
           }
         } catch (err) {
           results[index] = { file, error: describeError(err) };
@@ -447,11 +422,6 @@ export async function uploadBatch(options: BatchUploadOptions): Promise<BatchUpl
             };
           }
         }
-
-        // Pacing delay (5s - 12s) before the next album/batch
-        if (index < files.length) {
-          await sleep(5000 + Math.random() * 7000, signal);
-        }
       }
     }
 
@@ -495,18 +465,12 @@ export async function uploadBatch(options: BatchUploadOptions): Promise<BatchUpl
             options.onItemProgress?.(index, 0.05 + fraction * 0.95, uploadedBytes),
         });
         results[index] = { file, outcome };
-        if (index + 1 < files.length) {
-          await sleep(4000 + Math.random() * 4000, signal);
-        }
         continue;
       }
 
       const estimated = prepared.original.byteLength + (prepared.thumb?.bytes.byteLength ?? 0);
       if (pending.length > 0 && pendingBytes + estimated > TARGET_BUNDLE_SIZE) {
         await flushSafely();
-        if (index < files.length) {
-          await sleep(4000 + Math.random() * 4000, signal);
-        }
       }
 
       pending.push({

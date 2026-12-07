@@ -3,13 +3,14 @@
  * itself, and the automatic check that happens while the app is open (plus
  * Android's background worker when the build supports it).
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState, PermissionsAndroid, Platform } from 'react-native';
 import { Directory } from 'expo-file-system';
 import { useVault } from '../../state/VaultProvider';
 import { clearFolderFiles } from '../db';
 import { setFolderSyncBackgroundEnabled } from './background';
-import { nextScheduledAt, type FolderSchedule } from './schedule';
+import { isFolderSyncDue, nextScheduledAt, type FolderSchedule } from './schedule';
+import { NativeIge } from '../../../modules/native-ige';
 import {
   DEFAULT_FOLDER_SYNC_SETTINGS,
   loadFolderSyncSettings,
@@ -24,6 +25,28 @@ import type {
   FolderSyncSettings,
   FolderUploaded,
 } from './types';
+
+const ensureBackgroundBatteryPermission = async (): Promise<boolean> => {
+  if (Platform.OS !== 'android' || !NativeIge) return true;
+  if (NativeIge.isBatteryOptimizationIgnored()) return true;
+  const launched = NativeIge.requestIgnoreBatteryOptimizations();
+  if (!launched) return false;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      sub.remove();
+      clearTimeout(timeout);
+      setTimeout(resolve, 250);
+    };
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') finish();
+    });
+    const timeout = setTimeout(finish, 60_000);
+  });
+  return NativeIge.isBatteryOptimizationIgnored();
+};
 
 export interface FolderSyncController {
   readonly settings: FolderSyncSettings;
@@ -43,9 +66,18 @@ export interface FolderSyncController {
   setSchedule: (schedule: FolderSchedule) => Promise<void>;
   setWeekday: (weekday: number) => Promise<void>;
   setTime: (time: string) => Promise<void>;
+  saveSchedule: (patch: {
+    autoSync: boolean;
+    instantUpload: boolean;
+    schedule: FolderSchedule;
+    weekday: number;
+    time: string;
+  }) => Promise<void>;
   syncNow: () => void;
   checkNow: () => void;
   stop: () => void;
+  pause: () => void;
+  resume: () => void;
 }
 
 const describe = (failure: unknown): string =>
@@ -74,6 +106,7 @@ export function useFolderSync(options: {
     settingsRef.current = settings;
   }, [settings]);
   const runningRef = useRef(false);
+  const stoppedManuallyRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const { channelId, encrypt, onSynced } = options;
 
@@ -100,6 +133,9 @@ export function useFolderSync(options: {
   const run = useCallback(async (silent = false): Promise<void> => {
     const current = settingsRef.current;
     if (runningRef.current) return;
+    if (silent && (stoppedManuallyRef.current || current.paused || NativeIge?.isSyncPaused())) {
+      return;
+    }
     if (current.folders.length === 0) return;
     if (!account) {
       // The gallery opens before the Telegram handshake ends; an automatic run
@@ -122,6 +158,12 @@ export function useFolderSync(options: {
       setProgress({ phase: 'scanning', done: 0, total: 0, currentName: '', fraction: 0 });
     }
     try {
+      if (!silent) {
+        NativeIge?.showSyncNotification('Backing up photos…', 'Scanning folders…', 0, 0, false);
+      }
+      let lastProgressAt = 0;
+      let lastProgressDone = -1;
+      let lastProgressPhase: FolderSyncProgress['phase'] | null = null;
       const result = await syncFolder({
         channelId,
         folders: current.folders,
@@ -133,11 +175,36 @@ export function useFolderSync(options: {
         isFolderWanted: (uri) => settingsRef.current.folders.some((entry) => entry.uri === uri),
         signal: controller.signal,
         onProgress: (next) => {
+          if (NativeIge?.isSyncPaused()) {
+            controller.abort();
+            return;
+          }
           if (silent && next.phase === 'scanning') return;
           if (silent) setBusy(true);
-          setProgress(next);
+          const now = Date.now();
+          if (
+            next.phase !== lastProgressPhase ||
+            next.done !== lastProgressDone ||
+            now - lastProgressAt >= 150
+          ) {
+            lastProgressPhase = next.phase;
+            lastProgressDone = next.done;
+            lastProgressAt = now;
+            setProgress(next);
+          }
+          if (next.phase === 'uploading' && next.total > 0) {
+            NativeIge?.showSyncNotification(
+              `Backing up (${Math.min(next.done + 1, next.total)}/${next.total})`,
+              next.currentName || 'Uploading…',
+              next.done,
+              next.total,
+              false,
+            );
+          }
         },
       });
+      if (controller.signal.aborted) return;
+      NativeIge?.hideSyncNotification();
       const note = describeFolderSyncResult(result);
       const next = await patchFolderSyncSettings({
         lastSyncAt: Date.now(),
@@ -147,41 +214,118 @@ export function useFolderSync(options: {
       if (result.uploaded > 0 || result.failed > 0) setNotice(note);
       if (result.uploaded > 0) onSynced(result.uploadedItems);
     } catch (failure) {
-      setError(controller.signal.aborted ? 'Sync stopped.' : describe(failure));
+      if (!controller.signal.aborted) {
+        NativeIge?.hideSyncNotification();
+        setError(describe(failure));
+      }
     } finally {
-      abortRef.current = null;
-      runningRef.current = false;
-      setProgress(null);
-      setBusy(false);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        runningRef.current = false;
+        setProgress(null);
+        setBusy(false);
+        if (!NativeIge?.isSyncPaused()) NativeIge?.hideSyncNotification();
+      }
     }
   }, [account, channelId, encrypt, onSynced]);
 
-  // Automatic sync, the way a photo backup is expected to behave: new files go
-  // up as soon as the app sees them, not at the next scheduled slot. The daily
-  // or weekly time only decides when Android may wake the app in the
-  // background, since a phone app cannot watch a folder while it is closed.
+  // Re-arm native AlarmManager / MediaObserver whenever the app opens with autoSync on,
+  // or turn autoSync off if background battery permission was revoked in Android Settings.
+  useEffect(() => {
+    if (!loaded || !settings.autoSync) return;
+    if (Platform.OS === 'android' && NativeIge && !NativeIge.isBatteryOptimizationIgnored()) {
+      void patchFolderSyncSettings({ autoSync: false, instantUpload: false })
+        .then(setSettings)
+        .catch(() => undefined);
+      void setFolderSyncBackgroundEnabled(false).catch(() => undefined);
+      return;
+    }
+    if (settings.paused) return;
+    const dueAt = nextScheduledAt(settings.schedule, settings.weekday, settings.time);
+    void setFolderSyncBackgroundEnabled(true, true, dueAt).catch(() => undefined);
+  }, [
+    loaded,
+    settings.autoSync,
+    settings.paused,
+    settings.schedule,
+    settings.time,
+    settings.weekday,
+  ]);
+
+  // Automatic foreground check: only runs when the saved schedule is actually due
+  // and backup is not paused by the user.
   useEffect(() => {
     if (!loaded || stage !== 'ready' || !account) return;
     const check = (): void => {
       if (runningRef.current) return;
       const current = settingsRef.current;
-      if (current.folders.length === 0 || !current.autoSync || !channelId) return;
+      if (
+        current.folders.length === 0 ||
+        !current.autoSync ||
+        current.paused ||
+        NativeIge?.isSyncPaused() ||
+        !channelId
+      ) {
+        return;
+      }
+      if (!isFolderSyncDue(current)) return;
       void run(true);
     };
     check();
-    const timer = setInterval(check, 30_000);
+    const shouldPoll =
+      settings.autoSync && !settings.paused && settings.folders.length > 0 && Boolean(channelId);
+    const timer = shouldPoll ? setInterval(check, 60_000) : null;
     const subscription = AppState.addEventListener('change', (state) => {
       if (state !== 'active') return;
       void loadFolderSyncSettings()
-        .then((saved) => setSettings(saved))
+        .then(async (saved) => {
+          const nativePaused = NativeIge?.isSyncPaused() ?? false;
+          if (nativePaused && !saved.paused) {
+            const next = await patchFolderSyncSettings({ paused: true });
+            setSettings(next);
+            return;
+          }
+          setSettings(saved);
+        })
         .catch(() => undefined)
         .finally(check);
     });
+    const actionSub = NativeIge?.addListener?.('onSyncAction', ({ action }) => {
+      if (action === 'pause') {
+        stoppedManuallyRef.current = true;
+        abortRef.current?.abort();
+        abortRef.current = null;
+        runningRef.current = false;
+        setProgress(null);
+        setBusy(false);
+        setNotice('Backup paused.');
+        void patchFolderSyncSettings({ paused: true }).then(setSettings).catch(() => undefined);
+      } else if (action === 'resume') {
+        stoppedManuallyRef.current = false;
+        NativeIge?.setSyncPaused(false);
+        void patchFolderSyncSettings({ paused: false })
+          .then((next) => {
+            setSettings(next);
+            void run();
+          })
+          .catch(() => undefined);
+      }
+    });
     return () => {
-      clearInterval(timer);
+      if (timer) clearInterval(timer);
       subscription.remove();
+      actionSub?.remove();
     };
-  }, [account, channelId, loaded, run, stage]);
+  }, [
+    account,
+    channelId,
+    loaded,
+    run,
+    settings.autoSync,
+    settings.folders.length,
+    settings.paused,
+    stage,
+  ]);
 
   const chooseFolder = useCallback(async (): Promise<void> => {
     setError(null);
@@ -246,28 +390,25 @@ export function useFolderSync(options: {
   const setAutoSync = useCallback(
     async (enabled: boolean): Promise<void> => {
       setNotice(null);
+      stoppedManuallyRef.current = false;
       const next = await patchFolderSyncSettings({
         autoSync: enabled,
         autoSyncSince: enabled ? Date.now() : null,
       });
       setSettings(next);
-      if (enabled) {
-        // Catch up right away, but only after the toggle's animation has been
-        // painted: the folder listing is a blocking native call.
-        setTimeout(() => void run(true), 700);
-      }
       if (!enabled) {
-      await setFolderSyncBackgroundEnabled(false);
-      return;
-    }
-      const scheduled = await setFolderSyncBackgroundEnabled(true);
+        await setFolderSyncBackgroundEnabled(false);
+        return;
+      }
+      const dueAt = nextScheduledAt(next.schedule, next.weekday, next.time);
+      const scheduled = await setFolderSyncBackgroundEnabled(true, next.instantUpload, dueAt);
       if (!scheduled) {
         setError(
           'Background wake-ups are not available in this build, so new files upload whenever the app is open.',
         );
       }
     },
-    [run],
+    [],
   );
 
   const setSchedule = useCallback(async (schedule: FolderSchedule): Promise<void> => {
@@ -285,7 +426,71 @@ export function useFolderSync(options: {
     setSettings(next);
   }, []);
 
+  const saveSchedule = useCallback(
+    async (patch: {
+      autoSync: boolean;
+      instantUpload: boolean;
+      schedule: FolderSchedule;
+      weekday: number;
+      time: string;
+    }): Promise<void> => {
+      setError(null);
+      setNotice(null);
+      stoppedManuallyRef.current = false;
+      if (patch.autoSync) {
+        const batteryAllowed = await ensureBackgroundBatteryPermission();
+        if (!batteryAllowed) {
+          const disabled = await patchFolderSyncSettings({
+            autoSync: false,
+            instantUpload: false,
+            autoSyncSince: null,
+          });
+          setSettings(disabled);
+          await setFolderSyncBackgroundEnabled(false);
+          setError('Allow unrestricted background battery to enable Automatic backup.');
+          return;
+        }
+        NativeIge?.setSyncPaused(false);
+      }
+      const next = await patchFolderSyncSettings({
+        autoSync: patch.autoSync,
+        instantUpload: patch.autoSync,
+        paused: patch.autoSync ? false : settingsRef.current.paused,
+        autoSyncSince: patch.autoSync ? Date.now() : null,
+        schedule: patch.schedule,
+        weekday: patch.weekday,
+        time: patch.time,
+      });
+      setSettings(next);
+      if (!patch.autoSync) {
+        await setFolderSyncBackgroundEnabled(false, false);
+        setNotice('Automatic backup turned off.');
+        return;
+      }
+      if (Platform.OS === 'android' && Number(Platform.Version) >= 33) {
+        await PermissionsAndroid.request('android.permission.POST_NOTIFICATIONS').catch(
+          () => undefined,
+        );
+      }
+      const dueAt = nextScheduledAt(next.schedule, next.weekday, next.time);
+      const scheduled = await setFolderSyncBackgroundEnabled(true, patch.instantUpload, dueAt);
+      if (!scheduled) {
+        setError(
+          'Background wake-ups are not available in this build, so new files upload whenever the app is open.',
+        );
+        return;
+      }
+      setNotice(
+        settingsRef.current.paused
+          ? 'Schedule saved (still paused until you tap Resume).'
+          : 'Backup schedule saved.',
+      );
+    },
+    [],
+  );
+
   const syncNow = useCallback((): void => {
+    stoppedManuallyRef.current = false;
     void run();
   }, [run]);
 
@@ -340,33 +545,104 @@ export function useFolderSync(options: {
   }, []);
 
   const stop = useCallback((): void => {
+    stoppedManuallyRef.current = true;
     abortRef.current?.abort();
+    abortRef.current = null;
+    runningRef.current = false;
+    setProgress(null);
+    setBusy(false);
+    NativeIge?.hideSyncNotification();
+    setNotice('Sync stopped.');
   }, []);
 
-  const nextRunAt =
-    settings.folders.length > 0 && settings.autoSync
-      ? nextScheduledAt(settings.schedule, settings.weekday, settings.time)
-      : null;
+  const pause = useCallback((): void => {
+    stoppedManuallyRef.current = true;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    runningRef.current = false;
+    setProgress(null);
+    setBusy(false);
+    NativeIge?.setSyncPaused(true);
+    NativeIge?.showSyncNotification(
+      'Backup paused',
+      'Tap Resume to continue backing up',
+      0,
+      0,
+      true,
+    );
+    setNotice('Backup paused.');
+    void patchFolderSyncSettings({ paused: true }).then(setSettings).catch(() => undefined);
+  }, []);
 
-  return {
-    settings,
-    channelId,
-    busy,
-    checking,
-    progress,
-    error,
-    notice,
-    diagnostics,
-    nextRunAt,
-    chooseFolder,
-    removeFolder,
-    forgetFolder,
-    setAutoSync,
-    setSchedule,
-    setWeekday,
-    setTime,
-    syncNow,
-    checkNow,
-    stop,
-  };
+  const resume = useCallback((): void => {
+    stoppedManuallyRef.current = false;
+    NativeIge?.setSyncPaused(false);
+    NativeIge?.hideSyncNotification();
+    setNotice('Backup resumed.');
+    void patchFolderSyncSettings({ paused: false })
+      .then((next) => {
+        setSettings(next);
+        void run();
+      })
+      .catch(() => undefined);
+  }, [run]);
+
+  const nextRunAt = useMemo(
+    () =>
+      settings.folders.length > 0 && settings.autoSync
+        ? nextScheduledAt(settings.schedule, settings.weekday, settings.time)
+        : null,
+    [settings.autoSync, settings.folders.length, settings.schedule, settings.time, settings.weekday],
+  );
+
+  return useMemo(
+    () => ({
+      settings,
+      channelId,
+      busy,
+      checking,
+      progress,
+      error,
+      notice,
+      diagnostics,
+      nextRunAt,
+      chooseFolder,
+      removeFolder,
+      forgetFolder,
+      setAutoSync,
+      setSchedule,
+      setWeekday,
+      setTime,
+      saveSchedule,
+      syncNow,
+      checkNow,
+      stop,
+      pause,
+      resume,
+    }),
+    [
+      busy,
+      channelId,
+      checkNow,
+      checking,
+      chooseFolder,
+      diagnostics,
+      error,
+      forgetFolder,
+      nextRunAt,
+      notice,
+      pause,
+      progress,
+      removeFolder,
+      resume,
+      saveSchedule,
+      setAutoSync,
+      setSchedule,
+      setTime,
+      setWeekday,
+      settings,
+      stop,
+      syncNow,
+    ],
+  );
 }

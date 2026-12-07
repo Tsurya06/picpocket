@@ -15,11 +15,19 @@ import {
   type IEncryptionScheme,
 } from '@mtcute/core/utils.js';
 import { aesSchedule } from './aesCipher';
+import {
+  nativeCreateCtr,
+  nativeHash,
+  nativeHmacSha256,
+} from '../crypto/nativeCrypto';
+import { NativeIge } from '../../../modules/native-ige';
 
 const BLOCK = 16;
 
-/** AES-CTR built on single AES blocks, keeping the counter across calls. */
+/** AES-CTR built on native hardware AES when available, with pure-JS fallback. */
 function createCtr(key: Uint8Array, iv: Uint8Array): IAesCtr {
+  const native = nativeCreateCtr(key, iv);
+  if (native) return native;
   const schedule = aesSchedule(key);
   const counter = Uint8Array.from(iv);
   const keystream = new Uint8Array(BLOCK);
@@ -54,6 +62,18 @@ function createCtr(key: Uint8Array, iv: Uint8Array): IAesCtr {
  * with C_{-1} = iv[0..16] and P_{-1} = iv[16..32].
  */
 function createIge(key: Uint8Array, iv: Uint8Array): IEncryptionScheme {
+  if (NativeIge) {
+    const keyCopy = Uint8Array.from(key);
+    const ivCopy = Uint8Array.from(iv);
+    return {
+      encrypt(data: Uint8Array): Uint8Array {
+        return NativeIge!.encrypt(keyCopy, ivCopy, data);
+      },
+      decrypt(data: Uint8Array): Uint8Array {
+        return NativeIge!.decrypt(keyCopy, ivCopy, data);
+      },
+    };
+  }
   // One key schedule for the whole packet: every 16-byte block reuses it,
   // instead of expanding the key again per block like a sealed cipher does.
   const schedule = aesSchedule(key);
@@ -113,11 +133,11 @@ const hashOf = (algo: string | undefined) => {
 };
 
 export const cryptoProvider: ICryptoProvider = {
-  sha1: (data) => sha1(data),
-  sha256: (data) => sha256(data),
+  sha1: (data) => nativeHash('sha1', data) ?? sha1(data),
+  sha256: (data) => nativeHash('sha256', data) ?? sha256(data),
   pbkdf2: (password, salt, iterations, keylen = 64, algo) =>
     pbkdf2(hashOf(algo), password, salt, { c: iterations, dkLen: keylen }),
-  hmacSha256: (data, key) => hmac(sha256, key, data),
+  hmacSha256: (data, key) => nativeHmacSha256(key, data) ?? hmac(sha256, key, data),
   createAesCtr: (key, iv) => createCtr(key, iv),
   createAesIge: (key, iv) => createIge(key, iv),
   // The auth-key handshake needs this on every fresh session; mtcute ships a
