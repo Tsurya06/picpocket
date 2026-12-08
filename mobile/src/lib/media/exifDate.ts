@@ -155,11 +155,43 @@ const extractXmpTakenAt = (bytes: Uint8Array): number | null => {
   return Number.isFinite(ms) && ms > 0 ? ms : null;
 };
 
+/** Fallback for MP4/MOV `mvhd` box creation_time (seconds since 1904-01-01). */
+const extractMp4TakenAt = (bytes: Uint8Array): number | null => {
+  const limit = Math.min(bytes.byteLength, 64 * 1024);
+  const MAC_EPOCH_OFFSET_SEC = 2_082_844_800;
+  for (let i = 4; i + 20 < limit; i += 1) {
+    if (
+      bytes[i] === 0x6d && // m
+      bytes[i + 1] === 0x76 && // v
+      bytes[i + 2] === 0x68 && // h
+      bytes[i + 3] === 0x64 // d
+    ) {
+      const version = bytes[i + 4] ?? 0;
+      let secsSince1904 = 0;
+      if (version === 0 && i + 12 <= limit) {
+        secsSince1904 = readU32(bytes, i + 8, false);
+      } else if (version === 1 && i + 16 <= limit) {
+        const hi = readU32(bytes, i + 8, false);
+        const lo = readU32(bytes, i + 12, false);
+        secsSince1904 = hi * 4_294_967_296 + lo;
+      } else {
+        continue;
+      }
+      const unixMs = (secsSince1904 - MAC_EPOCH_OFFSET_SEC) * 1000;
+      if (unixMs >= 946_684_800_000 && unixMs <= Date.now() + 86_400_000) {
+        return unixMs;
+      }
+    }
+  }
+  return null;
+};
+
 /** Fallback for screenshots, WhatsApp media, and camera/Unix-epoch filenames. */
 export function extractFilenameTakenAt(fileName: string): number | null {
-  const full = /(?:^|[^0-9])(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)[-_ T]?([0-2]\d)([0-5]\d)([0-5]\d)(?:[^0-9]|$)/.exec(
-    fileName,
-  );
+  const full =
+    /(?:^|[^0-9])(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)[-_ T]?([0-2]\d)[-_:]?([0-5]\d)[-_:]?([0-5]\d)(?:[^0-9]|$)/.exec(
+      fileName,
+    );
   if (full) {
     const ms = new Date(
       Number(full[1]),
@@ -180,17 +212,17 @@ export function extractFilenameTakenAt(fileName: string): number | null {
       if (Number.isFinite(ms) && ms > 0 && ms <= Date.now() + 86_400_000) return ms;
     }
   }
-  // 13-digit millisecond Unix timestamp (e.g. 1731580000000.jpg)
-  const unixMs = /(?:^|[^0-9])(1[6-9]\d{11})(?:[^0-9]|$)/.exec(fileName);
+  // 13-digit millisecond Unix timestamp (2010–2039, e.g. 1731580000000.jpg)
+  const unixMs = /(?:^|[^0-9])(1[2-9]\d{11})(?:[^0-9]|$)/.exec(fileName);
   if (unixMs?.[1]) {
     const ms = Number(unixMs[1]);
-    if (ms >= 1_577_836_800_000 && ms <= Date.now() + 86_400_000) return ms;
+    if (ms >= 1_262_304_000_000 && ms <= Date.now() + 86_400_000) return ms;
   }
-  // 10-digit second Unix timestamp (e.g. 1731580000.jpg)
-  const unixSec = /(?:^|[^0-9])(1[6-9]\d{8})(?:[^0-9]|$)/.exec(fileName);
+  // 10-digit second Unix timestamp (2010–2039, e.g. 1731580000.jpg)
+  const unixSec = /(?:^|[^0-9])(1[2-9]\d{8})(?:[^0-9]|$)/.exec(fileName);
   if (unixSec?.[1]) {
     const ms = Number(unixSec[1]) * 1000;
-    if (ms >= 1_577_836_800_000 && ms <= Date.now() + 86_400_000) return ms;
+    if (ms >= 1_262_304_000_000 && ms <= Date.now() + 86_400_000) return ms;
   }
   return null;
 }
@@ -207,6 +239,9 @@ export function resolveMediaTakenAt(options: {
 
   const fromXmp = extractXmpTakenAt(options.bytes);
   if (fromXmp !== null) return fromXmp;
+
+  const fromMp4 = extractMp4TakenAt(options.bytes);
+  if (fromMp4 !== null) return fromMp4;
 
   const exifObj = options.exif;
   if (exifObj) {

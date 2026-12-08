@@ -188,6 +188,15 @@ export async function loadTimelineCache<T>(channelId: string): Promise<T[]> {
   }
 }
 
+export async function deleteTimelineCache(channelId?: string): Promise<void> {
+  const db = await open();
+  if (channelId) {
+    await db.runAsync('DELETE FROM timeline_cache WHERE channelId = ?', channelId);
+    return;
+  }
+  await db.runAsync('DELETE FROM timeline_cache');
+}
+
 /** Wipes every local table. Telegram channels are untouched. */
 export async function resetAllData(): Promise<void> {
   const db = await open();

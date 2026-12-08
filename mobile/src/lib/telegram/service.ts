@@ -24,6 +24,7 @@ import {
   channelDescriptionCaption,
   channelHeaderCaption,
   parseChannelHeader,
+  savedVaultHeaderCaption,
   type ChannelHeader,
 } from './channelHeader';
 import { describeFloodWait } from './floodWait';
@@ -651,25 +652,68 @@ class TelegramService {
     return headers;
   }
 
-  /** Every distinct vault header across the account, used after a reinstall. */
+  /** Every distinct vault header across Saved Messages and channels, used after a reinstall. */
   async findAllVaultHeaders(): Promise<ChannelHeader[]> {
-    const results = await withFloodWait(() =>
-      this.requireClient().searchGlobal({
-        query: CHANNEL_HEADER_PREFIX.replace(/:$/, ''),
-        limit: 50,
-      }),
-    );
+    const client = this.requireClient();
+    const [saved, global] = await Promise.all([
+      withFloodWait(() =>
+        client.searchMessages({
+          chatId: 'me',
+          query: CHANNEL_HEADER_PREFIX.replace(/:$/, ''),
+          limit: 20,
+        }),
+      ).catch(() => []),
+      withFloodWait(() =>
+        client.searchGlobal({
+          query: CHANNEL_HEADER_PREFIX.replace(/:$/, ''),
+          limit: 50,
+        }),
+      ).catch(() => []),
+    ]);
     const seen = new Set<string>();
     const headers: ChannelHeader[] = [];
-    for (const message of results) {
+    for (const message of [...saved, ...global]) {
       const header = parseChannelHeader(message.text);
       if (!header) continue;
-      const key = `${header.saltB64}:${header.verifierB64}`;
+      const key = `${header.saltB64}:${header.verifierB64}:${Boolean(header.passphraseWrap)}`;
       if (seen.has(key)) continue;
       seen.add(key);
       headers.push(header);
     }
     return headers;
+  }
+
+  /**
+   * Mirrors the user's primary vault header to Telegram Saved Messages ("me")
+   * with a clear warning so deleting all channels still preserves vault recovery.
+   */
+  async publishSavedVaultHeader(header: ChannelHeader): Promise<void> {
+    const client = this.requireClient();
+    const existing = await withFloodWait(() =>
+      client.searchMessages({
+        chatId: 'me',
+        query: CHANNEL_HEADER_PREFIX.replace(/:$/, ''),
+        limit: 20,
+      }),
+    ).catch(() => []);
+    const alreadySaved = existing.some((message) => {
+      const parsed = parseChannelHeader(message.text);
+      if (!parsed) return false;
+      return (
+        parsed.saltB64 === header.saltB64 &&
+        parsed.verifierB64 === header.verifierB64 &&
+        Boolean(parsed.recovery) === Boolean(header.recovery) &&
+        JSON.stringify(parsed.passphraseWrap ?? null) ===
+          JSON.stringify(header.passphraseWrap ?? null)
+      );
+    });
+    if (alreadySaved) return;
+    const message = await withFloodWait(() =>
+      client.sendText('me', savedVaultHeaderCaption(header)),
+    );
+    await withFloodWait(() =>
+      client.pinMessage({ chatId: 'me', message: message.id, notify: false }),
+    ).catch(() => undefined);
   }
 
   /** Finds a vault header anywhere in the account, used after a reinstall. */
@@ -977,9 +1021,11 @@ class TelegramService {
   async deleteMessages(channelId: string, ids: readonly number[]): Promise<void> {
     if (ids.length === 0) return;
     const chat = await this.resolveChat(channelId);
-    await withFloodWait(() =>
-      this.requireClient().deleteMessagesById(chat.inputPeer, [...ids]),
-    );
+    const client = this.requireClient();
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100);
+      await withFloodWait(() => client.deleteMessagesById(chat.inputPeer, batch));
+    }
   }
 }
 

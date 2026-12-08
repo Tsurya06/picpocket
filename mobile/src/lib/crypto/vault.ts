@@ -80,7 +80,7 @@ class Vault {
    */
   private entryPassphrase: string | null = null;
   private publicUploadKey: Uint8Array | null = null;
-  private readonly channelKeys = new Map<string, Uint8Array>();
+  private readonly channelKeys = new Map<string, Uint8Array[]>();
 
   get isUnlocked(): boolean {
     return this.vaultKey !== null;
@@ -157,14 +157,62 @@ class Vault {
 
   keyFor(channelId?: string): Uint8Array {
     if (channelId) {
-      const channelKey = this.channelKeys.get(channelId);
-      if (channelKey) return channelKey;
+      const first = this.channelKeys.get(channelId)?.[0];
+      if (first) return first;
     }
     return this.requireKey();
   }
 
+  private keysFor(channelId?: string): Uint8Array[] {
+    const keys: Uint8Array[] = [];
+    const seen = (candidate: Uint8Array): boolean =>
+      keys.some(
+        (existing) =>
+          existing.byteLength === candidate.byteLength &&
+          existing.every((byte, index) => byte === candidate[index]),
+      );
+    if (channelId) {
+      for (const entry of this.channelKeys.get(channelId) ?? []) {
+        if (!seen(entry)) keys.push(entry);
+      }
+    }
+    const primary = this.requireKey();
+    if (!seen(primary)) keys.push(primary);
+    return keys;
+  }
+
+  private addChannelKey(channelId: string, key: Uint8Array): void {
+    const existing = this.channelKeys.get(channelId) ?? [];
+    if (
+      existing.some(
+        (entry) =>
+          entry.byteLength === key.byteLength &&
+          entry.every((byte, index) => byte === key[index]),
+      )
+    ) {
+      return;
+    }
+    this.channelKeys.set(channelId, [...existing, key]);
+  }
+
+  private openWithAnyKey(
+    channelId: string | undefined,
+    opener: (key: Uint8Array) => Uint8Array,
+  ): Uint8Array {
+    const keys = this.keysFor(channelId);
+    let lastError: unknown;
+    for (const key of keys) {
+      try {
+        return opener(key);
+      } catch (failure) {
+        lastError = failure;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Could not decrypt with available keys.');
+  }
+
   hasKeyFor(channelId: string): boolean {
-    return this.vaultKey !== null && this.channelKeys.has(channelId);
+    return this.vaultKey !== null && (this.channelKeys.get(channelId)?.length ?? 0) > 0;
   }
 
   async unlock(
@@ -274,7 +322,7 @@ class Vault {
       if (!verifierB64.startsWith(VERIFIER_PREFIX)) return false;
       const plain = openGcm(key, fromBase64Url(verifierB64.slice(VERIFIER_PREFIX.length)));
       if (new TextDecoder().decode(plain) !== VERIFIER_PLAINTEXT) return false;
-      this.channelKeys.set(channelId, key);
+      this.addChannelKey(channelId, key);
       return true;
     } catch {
       return false;
@@ -303,7 +351,7 @@ class Vault {
     if (new TextDecoder().decode(plain) !== VERIFIER_PLAINTEXT) {
       throw new Error('That passphrase does not unlock this channel.');
     }
-    this.channelKeys.set(channelId, key);
+    this.addChannelKey(channelId, key);
   }
 
   encryptBytes(bytes: Uint8Array, channelId?: string): Uint8Array {
@@ -320,16 +368,16 @@ class Vault {
 
   decryptBytes(payload: Uint8Array, channelId?: string): Uint8Array {
     if (hasSealedMagic(payload)) {
-      const key = this.requireKey();
-      return openWithPrivateKey(
-        deriveSealedKeypair(key).privateKey,
-        payload.subarray(MAGIC_SEALED.byteLength),
+      const sealed = payload.subarray(MAGIC_SEALED.byteLength);
+      return this.openWithAnyKey(channelId, (key) =>
+        openWithPrivateKey(deriveSealedKeypair(key).privateKey, sealed),
       );
     }
     if (payload.byteLength <= MAGIC.byteLength + IV_BYTES || !hasMagic(payload)) {
       throw new Error('This document is not a PicPocket file.');
     }
-    return openGcm(this.keyFor(channelId), payload.subarray(MAGIC.byteLength));
+    const raw = payload.subarray(MAGIC.byteLength);
+    return this.openWithAnyKey(channelId, (key) => openGcm(key, raw));
   }
 
   /**
@@ -341,7 +389,7 @@ class Vault {
     if (payload.byteLength <= IV_BYTES) {
       throw new Error('Packed slice is truncated.');
     }
-    return openGcm(this.keyFor(channelId), payload);
+    return this.openWithAnyKey(channelId, (key) => openGcm(key, payload));
   }
 
   /** Database chunks and the manifest use the same envelope as media bytes. */
@@ -371,12 +419,13 @@ class Vault {
   decryptMeta(caption: string, channelId?: string): VaultMetadata {
     let plain: Uint8Array;
     if (caption.startsWith(META_SEALED_PREFIX)) {
-      const key = this.requireKey();
       const raw = fromBase64Url(caption.slice(META_SEALED_PREFIX.length));
-      plain = openWithPrivateKey(deriveSealedKeypair(key).privateKey, raw);
+      plain = this.openWithAnyKey(channelId, (key) =>
+        openWithPrivateKey(deriveSealedKeypair(key).privateKey, raw),
+      );
     } else if (caption.startsWith(META_PREFIX)) {
       const raw = fromBase64Url(caption.slice(META_PREFIX.length));
-      plain = openGcm(this.keyFor(channelId), raw);
+      plain = this.openWithAnyKey(channelId, (key) => openGcm(key, raw));
     } else {
       throw new Error('Not a PicPocket metadata caption.');
     }

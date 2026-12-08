@@ -27,6 +27,7 @@
  */
 import { Directory, File } from 'expo-file-system';
 import { getInfoAsync, StorageAccessFramework } from 'expo-file-system/legacy';
+import { NativeIge } from '../../../modules/native-ige';
 import { kindForFile, mimeForFile, shouldSkipName } from './classify';
 import { fileNameOf, folderTreeUriOf } from './uri';
 import type { FolderFile, FolderScan } from './types';
@@ -107,6 +108,7 @@ const describeError = (failure: unknown): string => {
 interface FileFacts {
   readonly size: number;
   readonly modifiedAt: number;
+  readonly takenAt?: number;
 }
 
 /**
@@ -118,13 +120,27 @@ interface FileFacts {
  */
 export const readFileFacts = async (uri: string): Promise<FileFacts | null> => {
   const key = stripSlash(uri);
+  const nativeFacts =
+    typeof NativeIge?.getFileFacts === 'function'
+      ? await NativeIge.getFileFacts(key).catch(() => null)
+      : null;
+
   if (!isContentUri(key)) {
     try {
       const file = new File(key);
       if (!file.exists) return null;
-      const size = typeof file.size === 'number' ? file.size : 0;
-      const modified = typeof file.modificationTime === 'number' ? file.modificationTime : 0;
-      return { size, modifiedAt: modified };
+      const size = typeof file.size === 'number' ? file.size : (nativeFacts?.size ?? 0);
+      const modified =
+        nativeFacts && nativeFacts.modifiedAt > 0
+          ? nativeFacts.modifiedAt
+          : typeof file.modificationTime === 'number'
+            ? file.modificationTime
+            : 0;
+      return {
+        size,
+        modifiedAt: modified,
+        ...(nativeFacts && nativeFacts.takenAt > 0 ? { takenAt: nativeFacts.takenAt } : {}),
+      };
     } catch {
       return null;
     }
@@ -137,13 +153,21 @@ export const readFileFacts = async (uri: string): Promise<FileFacts | null> => {
       modificationTime?: number;
     };
     if (info.exists !== true || info.isDirectory === true) return null;
+    const rawMod =
+      typeof info.modificationTime === 'number' && Number.isFinite(info.modificationTime)
+        ? info.modificationTime
+        : 0;
+    const infoMod = rawMod > 0 ? (rawMod > 1e12 ? Math.round(rawMod) : Math.round(rawMod * 1000)) : 0;
+    const modifiedAt =
+      nativeFacts && nativeFacts.modifiedAt > 0 ? Math.round(nativeFacts.modifiedAt) : infoMod;
+    const size =
+      typeof info.size === 'number' && Number.isFinite(info.size) && info.size > 0
+        ? Math.round(info.size)
+        : Math.max(0, Math.round(nativeFacts?.size ?? 0));
     return {
-      size: typeof info.size === 'number' && Number.isFinite(info.size) ? Math.max(0, Math.round(info.size)) : 0,
-      // The legacy API reports seconds; signatures are compared in milliseconds.
-      modifiedAt:
-        typeof info.modificationTime === 'number' && Number.isFinite(info.modificationTime)
-          ? Math.round(info.modificationTime * 1000)
-          : 0,
+      size,
+      modifiedAt,
+      ...(nativeFacts && nativeFacts.takenAt > 0 ? { takenAt: Math.round(nativeFacts.takenAt) } : {}),
     };
   } catch {
     return null;

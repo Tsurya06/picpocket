@@ -88,4 +88,6 @@ export interface FolderSyncResult {
   readonly unreadable: number;
   /** What just went up, so the grid can show it without refetching. */
   readonly uploadedItems: readonly FolderUploaded[];
+  /** True when the run stopped early because internet/Telegram disconnected. */
+  readonly pausedOffline?: boolean;
 }

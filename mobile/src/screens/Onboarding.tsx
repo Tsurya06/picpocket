@@ -43,6 +43,7 @@ export function Onboarding(): React.JSX.Element {
     error,
     info,
     hasVault,
+    existingVaultFound,
     hasRecovery,
     recoverySetup,
     qr,
@@ -125,7 +126,9 @@ export function Onboarding(): React.JSX.Element {
   };
 
   const unlockSubtitle = !hasVault
-    ? 'Choose a passphrase. It locks your library on this phone and keeps every upload private.'
+    ? existingVaultFound
+      ? 'Existing vault found in Telegram. Enter your passphrase or 24-word recovery key to continue.'
+      : 'Choose a passphrase. It locks your library on this phone and keeps every upload private.'
     : askingBiometrics
       ? biometricIsFace
         ? 'Look at your phone to open your library.'
@@ -182,8 +185,8 @@ export function Onboarding(): React.JSX.Element {
   return (
     <SafeAreaView style={styles.safe}>
       <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={[styles.flex, { overflow: 'hidden' }]}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
         <View style={styles.topBar}>
           <View style={styles.brand}>
@@ -224,7 +227,7 @@ export function Onboarding(): React.JSX.Element {
                 <Feather name="lock" size={22} color={palette.accent} />
               </View>
               <Text style={styles.title}>
-                {hasVault ? 'Welcome back' : 'Protect your library'}
+                {hasVault ? 'Welcome back' : existingVaultFound ? 'Unlock your vault' : 'Protect your library'}
               </Text>
               <Text style={styles.subtitle}>{unlockSubtitle}</Text>
 
@@ -260,7 +263,11 @@ export function Onboarding(): React.JSX.Element {
                   {busy && keyProgress !== null ? (
                     <ProgressBar
                       fraction={keyProgress}
-                      label={hasVault ? 'Unlocking your library…' : 'Creating your library…'}
+                      label={
+                        hasVault || existingVaultFound
+                          ? 'Unlocking your library…'
+                          : 'Creating your library…'
+                      }
                     />
                   ) : null}
 

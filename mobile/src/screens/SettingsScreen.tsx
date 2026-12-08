@@ -20,6 +20,7 @@ import Constants from 'expo-constants';
 import Feather from '@expo/vector-icons/Feather';
 import { ChannelPickerModal } from '../components/ChannelPickerModal';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { FEATURES } from '../lib/features';
 import { clearMediaCache, mediaCacheStats } from '../lib/media/files';
 import { useVault } from '../state/VaultProvider';
 import { useStyles, useTheme, type Palette } from '../theme';
@@ -103,8 +104,10 @@ function Section({ label, children }: { label: string; children: ReactNode }): J
 
 export const SettingsScreen = memo(function SettingsScreen({
   showBack = false,
+  active = true,
 }: {
   readonly showBack?: boolean;
+  readonly active?: boolean;
 }): JSX.Element {
   const {
     account,
@@ -136,10 +139,11 @@ export const SettingsScreen = memo(function SettingsScreen({
   const router = useRouter();
 
   useEffect(() => {
+    if (!active) return;
     void mediaCacheStats()
       .then(setCache)
       .catch(() => undefined);
-  }, []);
+  }, [active]);
 
   const clearCache = async (): Promise<void> => {
     setClearing(true);
@@ -240,18 +244,18 @@ export const SettingsScreen = memo(function SettingsScreen({
               />
             }
           />
-          <View style={styles.divider} />
-          <Row
-            icon="message-circle"
-            title="WhatsApp Backup"
-            detail="Encrypted chat media & database backup"
-            disabled
-            right={
-              <View style={styles.comingSoonPill}>
-                <Text style={styles.comingSoonText}>Coming soon</Text>
-              </View>
-            }
-          />
+          {FEATURES.whatsappBackup ? (
+            <>
+              <View style={styles.divider} />
+              <Row
+                icon="message-circle"
+                title="WhatsApp Backup"
+                detail="Encrypted chat media & database backup"
+                chevron
+                onPress={() => router.push('/whatsapp')}
+              />
+            </>
+          ) : null}
         </Section>
 
         <Section label="SECURITY">
@@ -606,17 +610,6 @@ const createStyles = (colors: Palette) =>
     clearBtnText: {
       fontSize: 14,
       fontWeight: '500',
-    },
-    comingSoonPill: {
-      backgroundColor: colors.surface,
-      borderRadius: 999,
-      paddingHorizontal: 10,
-      paddingVertical: 4,
-    },
-    comingSoonText: {
-      fontSize: 11,
-      fontWeight: '500',
-      color: colors.muted,
     },
     advancedToggle: {
       flexDirection: 'row',

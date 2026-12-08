@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Directory } from 'expo-file-system';
-import { useRouter } from 'expo-router';
+import { Redirect, useRouter } from 'expo-router';
+import { FEATURES } from '../../lib/features';
 import { useVault } from '../../state/VaultProvider';
 import { ChannelPickerModal } from '../../components/ChannelPickerModal';
 import { TopBar } from '../../components/TopBar';
 import { useTabSwipe } from '../../hooks/useTabSwipe';
+import {
+  finishUploadNotification,
+  startUploadNotification,
+  updateUploadNotification,
+} from '../../lib/media/uploadNotification';
 import { scanWhatsAppDirectory } from '../../lib/whatsapp/scan';
 import {
   loadRemoteWhatsAppBackup,
@@ -21,6 +27,7 @@ import type {
 import { hasAnyMedia } from '../../lib/whatsapp/types';
 import { isSyncDue } from '../../lib/schedule';
 import { getSetting } from '../../lib/db';
+import { describeTelegramError } from '../../lib/telegram/errors';
 import { WHATSAPP_LAST_NOTE_KEY } from '../../lib/whatsapp/background';
 import { triggerBackgroundWorkerNow } from '../../lib/background/worker';
 import { Button, Card, Label, Notice, ProgressBar, Screen, Toggle } from '../../ui';
@@ -36,11 +43,14 @@ const formatBytes = (bytes: number): string => {
 const describe = (failure: unknown): string =>
   failure instanceof DOMException && failure.name === 'AbortError'
     ? 'Cancelled.'
-    : failure instanceof Error && failure.message
-      ? failure.message
-      : 'Something went wrong. Please try again.';
+    : describeTelegramError(failure, 'Something went wrong. Please try again.');
 
 export default function WhatsAppScreen(): JSX.Element {
+  if (!FEATURES.whatsappBackup) return <Redirect href="/" />;
+  return <WhatsAppBackupScreen />;
+}
+
+function WhatsAppBackupScreen(): JSX.Element {
   const {
     channel,
     folder,
@@ -179,13 +189,23 @@ export default function WhatsAppScreen(): JSX.Element {
         bytesDone: 0,
         bytesTotal: 0,
       });
+      const notification = startUploadNotification('Backing up WhatsApp', 'Preparing…');
       try {
         const result = await syncWhatsAppBackup({
           channelId: channel.id,
           scan: current,
           media,
           signal: controller.signal,
-          onProgress: setProgress,
+          onProgress: (next) => {
+            setProgress(next);
+            updateUploadNotification(
+              notification,
+              'Backing up WhatsApp',
+              next.label,
+              next.fraction * 100,
+              100,
+            );
+          },
         });
         await markSynced();
         setNote(
@@ -197,6 +217,7 @@ export default function WhatsAppScreen(): JSX.Element {
       } catch (failure) {
         setError(describe(failure));
       } finally {
+        finishUploadNotification(notification);
         runningRef.current = false;
         abortRef.current = null;
         setBusy(null);

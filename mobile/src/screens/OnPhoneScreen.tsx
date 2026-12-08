@@ -14,7 +14,11 @@ import { useLibrary } from '../state/LibraryProvider';
 import { useVault } from '../state/VaultProvider';
 import { useStyles, useTheme, type Palette } from '../theme';
 
-export const OnPhoneScreen = memo(function OnPhoneScreen(): JSX.Element {
+export const OnPhoneScreen = memo(function OnPhoneScreen({
+  active = true,
+}: {
+  readonly active?: boolean;
+}): JSX.Element {
   const { channel } = useVault();
   const { folderSync, localLibrary, activatePhoneLibrary } = useLibrary();
   const { palette } = useTheme();
@@ -25,8 +29,11 @@ export const OnPhoneScreen = memo(function OnPhoneScreen(): JSX.Element {
   const [previewId, setPreviewId] = useState<string | null>(null);
 
   useEffect(() => {
+    // The pager may mount this page while it is still sliding in; wait until it
+    // is the visible tab before scanning folders and decoding thumbnails.
+    if (!active) return;
     activatePhoneLibrary();
-  }, [activatePhoneLibrary]);
+  }, [activatePhoneLibrary, active]);
 
   const { settings, busy, progress, resume, stop, syncNow, chooseFolder } = folderSync;
   const handlePreview = useCallback((photo: LocalPhoto) => setPreviewId(photo.id), []);

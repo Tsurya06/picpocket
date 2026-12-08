@@ -7,6 +7,7 @@ import { mergeTimelineItems, type MergeMode } from '../lib/media/merge';
 import { fetchTimelinePage } from '../lib/media/timeline';
 import type { MediaItem } from '../lib/media/types';
 import { loadTimelineCache, saveTimelineCache } from '../lib/db';
+import { describeTelegramError, isChannelGoneError } from '../lib/telegram/errors';
 import type { TimelineOffset } from '../lib/telegram/service';
 
 export interface PhotoTimelineApi {
@@ -31,18 +32,17 @@ interface PageResult {
   readonly next?: TimelineOffset;
   readonly skipped: number;
   readonly error?: string;
+  readonly channelGone?: boolean;
 }
-
-const describe = (failure: unknown): string =>
-  failure instanceof Error && failure.message ? failure.message : 'Could not read this channel.';
 
 export function usePhotoTimeline(options: {
   readonly channelIds: readonly string[];
   readonly enabled: boolean;
   /** False while Telegram is still connecting: paint cache, skip the network. */
   readonly online: boolean;
+  readonly onChannelsGone?: (channelIds: readonly string[]) => void;
 }): PhotoTimelineApi {
-  const { channelIds, enabled, online } = options;
+  const { channelIds, enabled, online, onChannelsGone } = options;
   const key = useMemo(() => [...channelIds].sort().join('|'), [channelIds]);
   const ids = useMemo(() => (key.length === 0 ? [] : key.split('|')), [key]);
 
@@ -78,6 +78,8 @@ export function usePhotoTimeline(options: {
   const [hasMore, setHasMore] = useState(false);
   const [skipped, setSkipped] = useState(0);
   const [reloadToken, setReloadToken] = useState(0);
+  /** Bumped by the delayed reconnect refresh so the cached grid is not cleared. */
+  const [silentToken, setSilentToken] = useState(0);
 
   /** `null` means "no further pages" for that channel. */
   const cursors = useRef(new Map<string, TimelineOffset | null>());
@@ -94,6 +96,9 @@ export function usePhotoTimeline(options: {
    */
   const removedIds = useRef(new Set<string>());
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const silentTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** True for the effect run started by the reconnect timer. */
+  const silentNext = useRef(false);
 
   const fetchPage = useCallback(
     async (channelId: string, cursor?: TimelineOffset): Promise<PageResult> => {
@@ -101,7 +106,13 @@ export function usePhotoTimeline(options: {
         const page = await fetchTimelinePage(channelId, cursor);
         return { channelId, items: page.items, skipped: page.skipped, ...(page.next ? { next: page.next } : {}) };
       } catch (failure) {
-        return { channelId, items: [], skipped: 0, error: describe(failure) };
+        return {
+          channelId,
+          items: [],
+          skipped: 0,
+          channelGone: isChannelGoneError(failure),
+          error: describeTelegramError(failure, 'Could not read this channel.'),
+        };
       }
     },
     [],
@@ -110,10 +121,17 @@ export function usePhotoTimeline(options: {
   const apply = useCallback((results: readonly PageResult[], mode: MergeMode = 'merge') => {
     const incoming: MediaItem[] = [];
     const failedChannels: string[] = [];
+    const goneChannels: string[] = [];
     let firstError: string | null = null;
     let missing = 0;
 
     for (const result of results) {
+      if (result.channelGone) {
+        goneChannels.push(result.channelId);
+        if (!firstError && result.error) firstError = result.error;
+        cursors.current.set(result.channelId, null);
+        continue;
+      }
       for (const item of result.items) {
         if (!removedIds.current.has(item.id)) incoming.push(item);
       }
@@ -125,12 +143,19 @@ export function usePhotoTimeline(options: {
       cursors.current.set(result.channelId, result.next ?? null);
     }
 
-    const next = commitItems((current) =>
-      mergeTimelineItems(current, incoming, mode, failedChannels),
-    );
+    const goneSet = new Set(goneChannels);
+    const next = commitItems((current) => {
+      const merged = mergeTimelineItems(current, incoming, mode, failedChannels);
+      return goneSet.size > 0 ? merged.filter((item) => !goneSet.has(item.channelId)) : merged;
+    });
 
-    // Keep the newest page per channel so the gallery opens offline.
+    // Keep the newest page per channel so the gallery opens offline, and
+    // immediately wipe stale cache for deleted/inaccessible channels.
     for (const result of results) {
+      if (result.channelGone) {
+        scheduleCacheWrite(result.channelId, []);
+        continue;
+      }
       const cached = next
         .filter((item) => item.channelId === result.channelId)
         .slice(0, CACHE_LIMIT);
@@ -139,10 +164,13 @@ export function usePhotoTimeline(options: {
     setSkipped((current) => (mode === 'merge' ? current + missing : missing));
     setHasMore([...cursors.current.values()].some((cursor) => cursor !== null));
     if (firstError) setError(firstError);
-  }, [commitItems, scheduleCacheWrite]);
+    if (goneChannels.length > 0) onChannelsGone?.(goneChannels);
+  }, [commitItems, onChannelsGone, scheduleCacheWrite]);
 
   useEffect(() => {
     const cameOnline = online && !wasOnline.current;
+    const silent = silentNext.current;
+    silentNext.current = false;
     wasOnline.current = online;
     if (!enabled || ids.length === 0) {
       const resetGen = generation.current + 1;
@@ -176,10 +204,12 @@ export function usePhotoTimeline(options: {
         commitItems(() => []);
         setSkipped(0);
       }
-      setLoading(true);
-      setLoadingMore(false);
-      setHasMore(false);
-      setError(null);
+      if (!silent) {
+        setLoading(true);
+        setLoadingMore(false);
+        setHasMore(false);
+        setError(null);
+      }
       if (channelChanged) {
         const cached = await Promise.all(
           ids.map(async (id) => ({ id, items: await loadTimelineCache<MediaItem>(id) })),
@@ -196,12 +226,22 @@ export function usePhotoTimeline(options: {
       lastKey.current = key;
 
       // The gallery was already painted from disk while the socket opened.
-      // Do not hit the network just because Telegram came up; the silent
-      // periodic/foreground refresh fetches new pages without replacing the
-      // cached view the user is looking at.
+      // Do not block that first frame on the network: schedule one silent
+      // merge refresh shortly after, so new photos arrive without a loader and
+      // without replacing the cached pages the user is looking at.
       if (cameOnline && itemsRef.current.length > 0) {
         busy.current = false;
         setLoading(false);
+        // The cache is already on screen. After a short beat, refresh the
+        // first page in the background and MERGE it, so reconnecting never
+        // blanks the gallery or drops the older cached pages.
+        if (silentTimer.current) clearTimeout(silentTimer.current);
+        silentTimer.current = setTimeout(() => {
+          silentTimer.current = null;
+          if (generation.current !== current) return;
+          silentNext.current = true;
+          setSilentToken((value) => value + 1);
+        }, 900);
         return;
       }
 
@@ -215,14 +255,15 @@ export function usePhotoTimeline(options: {
 
       const results = await Promise.all(ids.map((id) => fetchPage(id)));
       if (generation.current !== current) return;
-      // Replace, not merge: anything Telegram no longer returns was deleted.
-      apply(results, 'replace');
+      // A normal reload replaces the first page (so deletions disappear). The
+      // reconnect refresh merges, because it must not drop cached older pages.
+      apply(results, silent ? 'merge' : 'replace');
       busy.current = false;
       setLoading(false);
     })();
     // `ids` is derived from the sorted channel key, so the key is the real dep.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [apply, enabled, fetchPage, key, online, reloadToken]);
+  }, [apply, enabled, fetchPage, key, online, reloadToken, silentToken]);
 
   const loadMore = useCallback(async () => {
     if (!enabled || !online || busy.current) return;
@@ -257,6 +298,7 @@ export function usePhotoTimeline(options: {
   useEffect(
     () => () => {
       if (reloadTimer.current) clearTimeout(reloadTimer.current);
+      if (silentTimer.current) clearTimeout(silentTimer.current);
     },
     [],
   );

@@ -12,6 +12,7 @@ import { vault, type VaultMetadata } from '../crypto/vault';
 import { listFolderFiles, putFolderFile } from '../db';
 import { uploadAssets, type UploadAssetInput } from '../media/upload';
 import { resolveMediaTakenAt } from '../media/exifDate';
+import { isNetworkError } from '../telegram/errors';
 import { telegramService } from '../telegram/service';
 import { readFileFacts, scanFolder } from './scan';
 import type {
@@ -46,6 +47,7 @@ export interface FolderSyncOptions {
   readonly encrypt: boolean;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: FolderSyncProgress) => void;
+  readonly onUploaded?: (item: FolderUploaded) => void;
   /**
    * Stats every file instead of trusting the index. Automatic runs stay fast
    * (one listing, no per-file calls); a manual "Sync now" verifies everything.
@@ -64,6 +66,7 @@ interface OneFolderOptions {
   readonly encrypt: boolean;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: FolderSyncProgress) => void;
+  readonly onUploaded?: (item: FolderUploaded) => void;
   readonly deep?: boolean;
   readonly isFolderWanted?: (folderUri: string) => boolean;
 }
@@ -190,6 +193,7 @@ async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResul
   let failed = 0;
   let bytes = 0;
   let failedName: string | null = null;
+  let pausedOffline = false;
   const uploadedItems: FolderUploaded[] = [];
 
   for (let index = 0; index < pending.length; index += 1) {
@@ -225,7 +229,7 @@ async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResul
       uploaded += 1;
       bytes += entry.size;
       if (messageId > 0) {
-        uploadedItems.push({
+        const item: FolderUploaded = {
           messageId,
           name: entry.name,
           mime: entry.mime,
@@ -234,10 +238,16 @@ async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResul
           modifiedAt: entry.modifiedAt,
           takenAt,
           uri: entry.file.uri,
-        });
+        };
+        uploadedItems.push(item);
+        options.onUploaded?.(item);
       }
     } catch (failure) {
       if (options.signal?.aborted) throw failure;
+      if (isNetworkError(failure) || !telegramService.isConnected) {
+        pausedOffline = true;
+        break;
+      }
       failed += 1;
       if (failedName === null) {
         failedName = failure instanceof Error ? failure.message : entry.name;
@@ -267,6 +277,7 @@ async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResul
     entries: scan.entries,
     unreadable: scan.unreadable,
     uploadedItems,
+    ...(pausedOffline ? { pausedOffline: true } : {}),
   };
 }
 
@@ -283,6 +294,7 @@ interface ResultTotals {
   directories: number;
   entries: number;
   unreadable: number;
+  pausedOffline?: boolean;
 }
 
 const emptyTotals = (): ResultTotals => ({
@@ -313,6 +325,7 @@ export async function syncFolder(options: FolderSyncOptions): Promise<FolderSync
       ...(options.deep === true ? { deep: true } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+      ...(options.onUploaded ? { onUploaded: options.onUploaded } : {}),
       ...(options.isFolderWanted ? { isFolderWanted: options.isFolderWanted } : {}),
     });
     total.uploaded += result.uploaded;
@@ -327,6 +340,10 @@ export async function syncFolder(options: FolderSyncOptions): Promise<FolderSync
     total.unreadable += result.unreadable;
     total.uploadedItems.push(...result.uploadedItems);
     if (total.failedName === null && result.failedName !== null) total.failedName = result.failedName;
+    if (result.pausedOffline) {
+      total.pausedOffline = true;
+      break;
+    }
   }
   return total;
 }
@@ -353,7 +370,7 @@ export async function uploadFolderFile(options: {
       ? {
           ...options.file,
           size: facts.size,
-          modifiedAt: facts.modifiedAt,
+          modifiedAt: facts.modifiedAt || facts.takenAt || 0,
           signature: `${facts.size}:${facts.modifiedAt}`,
         }
       : options.file;

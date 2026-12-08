@@ -18,7 +18,6 @@ import {
   Alert,
   Animated,
   FlatList,
-  Image,
   Pressable,
   StyleSheet,
   Text,
@@ -26,9 +25,11 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import { Image } from 'expo-image';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
 import { ChannelVaultBanner } from '../components/ChannelVaultBanner';
+import { describeTelegramError } from '../lib/telegram/errors';
 import { DateFilter } from '../components/DateFilter';
 import { MediaViewer } from '../components/MediaViewer';
 import { deleteMediaItems } from '../lib/media/deletion';
@@ -55,8 +56,7 @@ import { useVault } from '../state/VaultProvider';
 import { radius, space, useStyles, useTheme, type Palette } from '../theme';
 import { Button, Notice, ProgressBar, Screen } from '../ui';
 
-const MAX_SELECTED_FILES = 100;
-const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
+const MAX_SELECTED_FILES = 500;
 
 const dayKeyOf = (timestamp: number): string => {
   const date = new Date(timestamp);
@@ -66,15 +66,6 @@ const dayKeyOf = (timestamp: number): string => {
 const monthKeyOf = (timestamp: number): string => {
   const date = new Date(timestamp);
   return `m${date.getFullYear()}-${date.getMonth()}`;
-};
-
-const springTo = (value: Animated.Value, to: number): void => {
-  Animated.spring(value, {
-    toValue: to,
-    useNativeDriver: true,
-    speed: 32,
-    bounciness: 8,
-  }).start();
 };
 
 const formatBytes = (bytes: number): string => {
@@ -90,8 +81,7 @@ const duration = (seconds?: number): string => {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 };
 
-const describe = (failure: unknown): string =>
-  failure instanceof Error ? failure.message : 'Something went wrong.';
+const describe = (failure: unknown): string => describeTelegramError(failure);
 
 const initialOf = (name: string): string => name.trim().charAt(0).toUpperCase() || 'V';
 
@@ -159,7 +149,6 @@ const MediaTile = memo(function MediaTile({
   const { palette } = useTheme();
   const [uri, setUri] = useState<string | null>(() => getCachedThumbnailUri(item));
   const [failed, setFailed] = useState(false);
-  const [scale] = useState(() => new Animated.Value(1));
   const longPressed = useRef(false);
 
   const [prevId, setPrevId] = useState(item.id);
@@ -201,14 +190,12 @@ const MediaTile = memo(function MediaTile({
   }, [item, online, uri]);
 
   return (
-    <AnimatedPressable
-      style={[styles.tile, { width, height, transform: [{ scale }] }]}
+    <Pressable
+      style={({ pressed }) => [styles.tile, { width, height, opacity: pressed ? 0.85 : 1 }]}
       delayLongPress={450}
       onPressIn={() => {
         longPressed.current = false;
-        springTo(scale, 0.96);
       }}
-      onPressOut={() => springTo(scale, 1)}
       onLongPress={() => {
         longPressed.current = true;
         onLongPress(item);
@@ -226,7 +213,15 @@ const MediaTile = memo(function MediaTile({
       accessibilityState={{ selected }}
     >
       {uri ? (
-        <Image source={{ uri }} fadeDuration={0} style={styles.tileImage} resizeMode="cover" />
+        <Image
+          source={{ uri }}
+          recyclingKey={item.id}
+          cachePolicy="memory-disk"
+          contentFit="cover"
+          allowDownscaling
+          transition={0}
+          style={styles.tileImage}
+        />
       ) : item.hasThumb && !failed ? (
         <ShimmerTile />
       ) : (
@@ -254,7 +249,7 @@ const MediaTile = memo(function MediaTile({
           {item.duration ? <Text style={styles.tileBadgeText}>{duration(item.duration)}</Text> : null}
         </View>
       ) : null}
-    </AnimatedPressable>
+    </Pressable>
   );
 });
 
@@ -472,37 +467,38 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
     [selectedItems],
   );
 
-  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 10 }).current;
-  const onViewableItemsChanged = useRef(
-    ({ viewableItems }: { viewableItems: { item: GalleryRow }[] }) => {
-      if (prefetchTimer.current) clearTimeout(prefetchTimer.current);
-      prefetchTimer.current = setTimeout(() => {
-        const list = rowsRef.current;
-        if (list.length === 0) return;
-        let first = list.length;
-        let last = -1;
-        const visibleKeys = new Set(viewableItems.map((entry) => entry.item.key));
-        for (let index = 0; index < list.length; index += 1) {
-          const row = list[index];
-          if (row && visibleKeys.has(row.key)) {
-            if (index < first) first = index;
-            if (index > last) last = index;
+  const [viewabilityConfig] = useState(() => ({ itemVisiblePercentThreshold: 10 }));
+  const [onViewableItemsChanged] = useState(
+    () =>
+      ({ viewableItems }: { viewableItems: { item: GalleryRow }[] }) => {
+        if (prefetchTimer.current) clearTimeout(prefetchTimer.current);
+        prefetchTimer.current = setTimeout(() => {
+          const list = rowsRef.current;
+          if (list.length === 0) return;
+          let first = list.length;
+          let last = -1;
+          const visibleKeys = new Set(viewableItems.map((entry) => entry.item.key));
+          for (let index = 0; index < list.length; index += 1) {
+            const row = list[index];
+            if (row && visibleKeys.has(row.key)) {
+              if (index < first) first = index;
+              if (index > last) last = index;
+            }
           }
-        }
-        if (last < first) return;
-        const from = Math.max(0, first - 4);
-        const to = Math.min(list.length - 1, last + 8);
-        const upcoming: MediaItem[] = [];
-        for (let index = from; index <= to; index += 1) {
-          const row = list[index];
-          if (row?.kind === 'items') {
-            for (const box of row.boxes) upcoming.push(box.item);
+          if (last < first) return;
+          const from = Math.max(0, first - 4);
+          const to = Math.min(list.length - 1, last + 8);
+          const upcoming: MediaItem[] = [];
+          for (let index = from; index <= to; index += 1) {
+            const row = list[index];
+            if (row?.kind === 'items') {
+              for (const box of row.boxes) upcoming.push(box.item);
+            }
           }
-        }
-        if (upcoming.length > 0) prefetchThumbnails(upcoming);
-      }, 150);
-    },
-  ).current;
+          if (upcoming.length > 0) prefetchThumbnails(upcoming);
+        }, 150);
+      },
+  );
 
   useEffect(
     () => () => {
@@ -588,6 +584,9 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
       timeline.updateItems(result.updatedItems);
       localLibrary.markUnuploaded(entries);
       localLibrary.refresh();
+      if (items.length - result.removeIds.length < 20 && timeline.hasMore) {
+        void timeline.loadMore();
+      }
       setNote(
         `Deleted ${result.removeIds.length} item${result.removeIds.length === 1 ? '' : 's'} from the channel.`,
       );
@@ -641,15 +640,19 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
     setLocalError(null);
     setBulkBusy(`Downloading 1 of ${selectedItems.length}…`);
     try {
+      let usedPublic = false;
       for (let index = 0; index < selectedItems.length; index += 1) {
         const entry = selectedItems[index];
         if (!entry) continue;
         setBulkBusy(`Downloading ${index + 1} of ${selectedItems.length}…`);
         const file = await loadOriginalFile(entry);
-        await saveFileToDocuments(file.uri, entry.fileName);
+        const saved = await saveFileToDocuments(file.uri, entry.fileName, entry.mimeType);
+        usedPublic = saved.publicFolder;
       }
       setNote(
-        `Saved ${selectedItems.length} file${selectedItems.length === 1 ? '' : 's'} into the PicPocket folder.`,
+        usedPublic
+          ? `Saved ${selectedItems.length} file${selectedItems.length === 1 ? '' : 's'} to Downloads/PicPocket.`
+          : `Saved ${selectedItems.length} file${selectedItems.length === 1 ? '' : 's'} in app storage (rebuild APK for Downloads/PicPocket).`,
       );
       clearSelection();
     } catch (failure) {
@@ -732,7 +735,6 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
 
       <Animated.View
         ref={vaultZoomHostRef}
-        renderToHardwareTextureAndroid
         style={[styles.listFill, vaultZoomStyle]}
         onLayout={vaultZoomOnLayout}
         {...vaultZoomPanHandlers}
@@ -744,19 +746,25 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
           style={styles.listFill}
           contentContainerStyle={styles.list}
           extraData={`${selectedIds.size}:${account !== null ? 1 : 0}`}
-          initialNumToRender={8}
-          maxToRenderPerBatch={6}
-          updateCellsBatchingPeriod={40}
-          windowSize={7}
+          initialNumToRender={12}
+          maxToRenderPerBatch={10}
+          updateCellsBatchingPeriod={16}
+          windowSize={11}
           scrollEnabled={!vaultZooming}
           onScroll={vaultZoomOnScroll}
           scrollEventThrottle={16}
           viewabilityConfig={viewabilityConfig}
           onViewableItemsChanged={onViewableItemsChanged}
-          onEndReachedThreshold={0.6}
-          onEndReached={() => void timeline.loadMore()}
+          onEndReachedThreshold={0.4}
+          onEndReached={() => {
+            if (!timeline.loadingMore && timeline.hasMore) void timeline.loadMore();
+          }}
           ListHeaderComponent={
-            offline || error || note || vaults.lockedIds.length > 0 ? (
+            offline ||
+            error ||
+            note ||
+            vaults.lockedIds.length > 0 ||
+            (vaults.settled && timeline.skipped > 0) ? (
               <View style={styles.header}>
                 {offline ? (
                   <>
@@ -1153,7 +1161,7 @@ const createStyles = (colors: Palette) =>
     tileBadgeText: { color: '#ffffff', fontSize: 9, fontWeight: '600' },
     center: { alignItems: 'center', gap: space(3), paddingVertical: space(12), paddingHorizontal: 24 },
     empty: { fontSize: 13, color: colors.muted, textAlign: 'center', lineHeight: 19 },
-    footer: { alignItems: 'center', gap: space(3), paddingVertical: space(4), minHeight: 48 },
+    footer: { alignItems: 'center', justifyContent: 'center', height: 68 },
     endText: { fontSize: 11, color: colors.muted },
     bulkBar: {
       position: 'absolute',

@@ -1,9 +1,15 @@
 {
   "expo": {
     "name": "PicPocket",
-    "slug": "temp",
+    "slug": "jhfjgh",
     "scheme": "picpocket",
     "version": "1.0.0",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/d0d513b0-5425-40cb-ad3f-9ed742efb970"
+    },
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -23,6 +29,7 @@
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+        "android.permission.WAKE_LOCK",
         "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
       ]
     },
@@ -44,7 +51,8 @@
       "expo-font",
       "./plugins/withWorkManagerProguard",
       "./plugins/withLeanApk",
-      "@react-native-community/datetimepicker"
+      "@react-native-community/datetimepicker",
+      "expo-image"
     ],
     "extra": {
       "router": {
@@ -53,8 +61,15 @@
         }
       },
       "eas": {
-        "projectId": "7a2c6f96-8108-43e3-bcff-76b8f3e05bb9"
+        "projectId": "d0d513b0-5425-40cb-ad3f-9ed742efb970"
       }
+    },
+    "owner": "gjgjhgj",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/d0d513b0-5425-40cb-ad3f-9ed742efb970"
     }
   }
 }

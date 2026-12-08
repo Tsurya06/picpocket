@@ -11,6 +11,7 @@ import {
 import * as Haptics from 'expo-haptics';
 import { AppState } from 'react-native';
 import {
+  deleteTimelineCache,
   getJsonSetting,
   getSetting,
   removeSetting,
@@ -33,6 +34,7 @@ import {
   type TelegramCredentials,
 } from '../lib/telegram/service';
 import { appCredentials } from '../lib/telegram/appCredentials';
+import { describeTelegramError } from '../lib/telegram/errors';
 import {
   biometricInfo,
   clearBackgroundPassphrase,
@@ -89,6 +91,7 @@ interface VaultContextValue {
   readonly error: string | null;
   readonly info: string | null;
   readonly hasVault: boolean;
+  readonly existingVaultFound: boolean;
   readonly hasRecovery: boolean;
   /** Words shown once, right after a vault is created. */
   readonly recoverySetup: { readonly words: string; readonly recovery: VaultRecovery } | null;
@@ -151,15 +154,13 @@ interface VaultContextValue {
 
 const VaultContext = createContext<VaultContextValue | null>(null);
 
-const cipherErrorMessage = (error: unknown): string => {
-  if (error instanceof Error && error.message) return error.message;
-  return 'Something went wrong. Please try again.';
-};
+const cipherErrorMessage = (error: unknown): string =>
+  describeTelegramError(error, 'Something went wrong. Please try again.');
 
 /** A Telegram reply that means the login is dead, not that the network is down. */
 const isExpiredSession = (failure: unknown): boolean =>
   /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|AUTH_KEY_DUPLICATED|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|not authorized|invalid session/i.test(
-    cipherErrorMessage(failure),
+    failure instanceof Error ? failure.message : String(failure),
   );
 
 const successHaptic = (): void => {
@@ -184,6 +185,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [hasVault, setHasVault] = useState(false);
+  const [foundRemoteVault, setFoundRemoteVault] = useState(false);
+  const existingVaultFound = stage === 'unlock' && !hasVault && foundRemoteVault;
   const [avatarUri, setAvatarUri] = useState<string | null>(null);
   const [hasRecovery, setHasRecovery] = useState(false);
   const [recoverySetup, setRecoverySetup] = useState<{
@@ -280,6 +283,10 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         })
         .filter((choice): choice is ChannelChoice => choice !== null);
       if (valid.length > 0) {
+        const validIds = new Set(valid.map((entry) => entry.id));
+        for (const old of saved) {
+          if (!validIds.has(old.id)) void deleteTimelineCache(old.id);
+        }
         setSelectedChannels(valid);
         setInfo(null);
         await persistChannels(valid, resolved.updatedAt);
@@ -289,6 +296,8 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       const fallback = list.find((entry) => entry.isCreator);
       if (!fallback) {
         setSelectedChannels([]);
+        await persistChannels([]);
+        void deleteTimelineCache();
         return;
       }
       const choice = { id: fallback.id, title: fallback.title };
@@ -485,15 +494,31 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     };
   }, [account, offline, retryConnection, stage]);
 
+  const syncSavedHeader = useCallback((profile: VaultProfile | null): void => {
+    if (!profile || !telegramService.isConnected) return;
+    void telegramService
+      .publishSavedVaultHeader({
+        v: 1,
+        saltB64: profile.saltB64,
+        verifierB64: profile.verifierB64,
+        ...(profile.recovery ? { recovery: profile.recovery } : {}),
+        ...(profile.passphraseWrap ? { passphraseWrap: profile.passphraseWrap } : {}),
+      })
+      .catch(() => undefined);
+  }, []);
+
   const enterVault = useCallback(async (): Promise<void> => {
     setOffline(false);
     setStage('ready');
+    void getJsonSetting<VaultProfile>('vaultProfile')
+      .then((profile) => syncSavedHeader(profile))
+      .catch(() => undefined);
     try {
       await loadChannels(null);
     } catch (failure) {
       setInfo(`Signed in, but channels did not load: ${cipherErrorMessage(failure)}.`);
     }
-  }, [loadChannels]);
+  }, [loadChannels, syncSavedHeader]);
 
   /**
    * After a successful unlock, refresh the copy "stay unlocked" promises, and
@@ -564,20 +589,33 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
 
         if (mode === 'create') {
           // On a reinstall, check if an existing vault header in Telegram
-          // already unlocks with this passphrase so we adopt its original salt
-          // and 24-word recovery instead of minting a mismatched new vault.
+          // already unlocks with this passphrase (or 24 recovery words) so we
+          // adopt its original salt and recovery instead of minting a new vault.
           const existingHeaders = await telegramService.findAllVaultHeaders().catch(() => []);
+          const isRecovery = looksLikeRecoveryWords(passphrase);
           for (const header of existingHeaders) {
             if (cancelled()) return;
             try {
-              const adopted = await vault.unlock(passphrase, {
-                saltB64: header.saltB64,
-                verifierB64: header.verifierB64,
-                ...(header.passphraseWrap
-                  ? { passphraseWrap: header.passphraseWrap as PassphraseWrap }
-                  : {}),
-                onProgress,
-              });
+              let adopted: { saltB64: string; verifierB64: string };
+              if (isRecovery) {
+                if (!header.recovery) continue;
+                await vault.unlockWithRecovery(
+                  passphrase,
+                  header.recovery as VaultRecovery,
+                  header.saltB64,
+                  header.verifierB64,
+                );
+                adopted = { saltB64: header.saltB64, verifierB64: header.verifierB64 };
+              } else {
+                adopted = await vault.unlock(passphrase, {
+                  saltB64: header.saltB64,
+                  verifierB64: header.verifierB64,
+                  ...(header.passphraseWrap
+                    ? { passphraseWrap: header.passphraseWrap as PassphraseWrap }
+                    : {}),
+                  onProgress,
+                });
+              }
               if (cancelled()) return;
               const profile: VaultProfile = {
                 ...adopted,
@@ -603,6 +641,10 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
             } catch {
               // Header belongs to a different passphrase; try the next one.
             }
+          }
+
+          if (isRecovery) {
+            throw new Error('No existing vault in Telegram matched those 24 recovery words.');
           }
 
           const result = await vault.unlock(passphrase, { onProgress });
@@ -698,6 +740,22 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       }
     })();
   }, [hasVault, stage, stayUnlocked, unlockVault]);
+
+  useEffect(() => {
+    if (stage !== 'unlock' || hasVault) return;
+    let cancelled = false;
+    void telegramService
+      .findAllVaultHeaders()
+      .then((headers) => {
+        if (!cancelled) setFoundRemoteVault(headers.length > 0);
+      })
+      .catch(() => {
+        if (!cancelled) setFoundRemoteVault(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasVault, stage]);
 
   const setStayUnlocked = useCallback(async (value: boolean): Promise<void> => {
     setStayUnlockedState(value);
@@ -825,6 +883,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       await setJsonSetting('vaultProfile', profile);
       setHasVault(true);
       setHasRecovery(true);
+      syncSavedHeader(profile);
       pendingProfile.current = null;
       setRecoverySetup(null);
       await rememberPassphrase();
@@ -847,7 +906,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
     } finally {
       setBusy(false);
     }
-  }, [connectStoredSession, enterVault, readCredentials, rememberPassphrase]);
+  }, [connectStoredSession, enterVault, readCredentials, rememberPassphrase, syncSavedHeader]);
 
   /** Closing the recovery sheet cancels vault creation, like the web app. */
   const cancelRecoverySetup = useCallback(async (): Promise<void> => {
@@ -892,6 +951,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         );
         const next: VaultProfile = { ...profile, passphraseWrap };
         await setJsonSetting('vaultProfile', next);
+        syncSavedHeader(next);
         setHasRecovery(true);
         setKeyProgress(1);
         // The wrapper made the new passphrase the way in; refresh the copies the
@@ -938,7 +998,14 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
         setKeyProgress(null);
       }
     },
-    [connectStoredSession, readCredentials, readSavedChannels, rememberPassphrase, selectedChannels],
+    [
+      connectStoredSession,
+      readCredentials,
+      readSavedChannels,
+      rememberPassphrase,
+      selectedChannels,
+      syncSavedHeader,
+    ],
   );
 
   const setEncryptUploads = useCallback((value: boolean): void => {
@@ -1120,9 +1187,11 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
   const toggleChannel = useCallback((choice: ChannelChoice): void => {
     setInfo(null);
     setSelectedChannels((current) => {
-      const next = current.some((entry) => entry.id === choice.id)
+      const removing = current.some((entry) => entry.id === choice.id);
+      const next = removing
         ? current.filter((entry) => entry.id !== choice.id)
         : [...current, choice];
+      if (removing) void deleteTimelineCache(choice.id);
       void persistChannels(next);
       void publishSelection(next);
       return next;
@@ -1266,6 +1335,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       error,
       info,
       hasVault,
+      existingVaultFound,
       hasRecovery,
       recoverySetup,
       encryptUploads,
@@ -1321,6 +1391,7 @@ export function VaultProvider({ children }: { children: ReactNode }): React.JSX.
       error,
       info,
       hasVault,
+      existingVaultFound,
       hasRecovery,
       recoverySetup,
       encryptUploads,

@@ -1,11 +1,10 @@
 /**
- * Channel picker with the same pieces as the web modal: search, refresh,
- * owner badges, staged multi-select with Done, and "create a private channel".
+ * Channel picker drawer: search, refresh, owner badges, instant multi-select
+ * checkboxes, and "create a private channel".
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ActivityIndicator,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -13,11 +12,12 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
+import { describeTelegramError } from '../lib/telegram/errors';
 import { useVault } from '../state/VaultProvider';
 import { Button, Hint, Label, Notice } from '../ui';
 import { radius, space, useStyles, useTheme, type Palette } from '../theme';
+import { BottomDrawer } from './BottomDrawer';
 
 export interface ChannelPickerModalProps {
   readonly visible: boolean;
@@ -46,15 +46,10 @@ export function ChannelPickerModal({
   const [title, setTitle] = useState('My PicPocket');
   const [localError, setLocalError] = useState<string | null>(null);
 
-  /** Staged selection: taps only change this draft until Done is pressed. */
-  const [draft, setDraft] = useState<Set<string>>(() => new Set());
-  const wasVisible = useRef(false);
-  useEffect(() => {
-    if (visible && !wasVisible.current) {
-      setDraft(new Set(selectedChannels.map((entry) => entry.id)));
-    }
-    wasVisible.current = visible;
-  }, [selectedChannels, visible]);
+  const selectedIds = useMemo(
+    () => new Set(selectedChannels.map((entry) => entry.id)),
+    [selectedChannels],
+  );
 
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -64,27 +59,6 @@ export function ChannelPickerModal({
     );
   }, [channels, search]);
 
-  const toggleDraft = (id: string): void => {
-    setDraft((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const commit = (): void => {
-    for (const entry of selectedChannels) {
-      if (!draft.has(entry.id)) toggleChannel(entry);
-    }
-    for (const entry of channels) {
-      if (draft.has(entry.id) && !selectedChannels.some((chosen) => chosen.id === entry.id)) {
-        toggleChannel({ id: entry.id, title: entry.title });
-      }
-    }
-    onClose();
-  };
-
   const create = async (): Promise<void> => {
     const trimmed = title.trim();
     if (trimmed.length < 2) {
@@ -93,20 +67,17 @@ export function ChannelPickerModal({
     }
     setLocalError(null);
     try {
-      const created = await createChannel(trimmed);
-      setDraft((current) => new Set(current).add(created.id));
+      await createChannel(trimmed);
       setShowCreate(false);
       setTitle('My PicPocket');
     } catch (failure) {
-      setLocalError(
-        failure instanceof Error ? failure.message : 'Telegram refused to create the channel.',
-      );
+      setLocalError(describeTelegramError(failure, 'Telegram refused to create the channel.'));
     }
   };
 
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
+    <BottomDrawer visible={visible} onClose={onClose} initialHeightRatio={0.66} maxHeightRatio={0.92}>
+      <View style={styles.safe}>
         <View style={styles.topBar}>
           <Text style={styles.title}>Choose your photo channels</Text>
           <View style={styles.topActions}>
@@ -156,13 +127,13 @@ export function ChannelPickerModal({
 
           <View style={styles.list}>
             {filtered.map((entry) => {
-              const active = draft.has(entry.id);
+              const active = selectedIds.has(entry.id);
               return (
                 <Pressable
                   key={entry.id}
                   accessibilityRole="switch"
                   accessibilityState={{ checked: active }}
-                  onPress={() => toggleDraft(entry.id)}
+                  onPress={() => toggleChannel({ id: entry.id, title: entry.title })}
                   style={[styles.row, active && styles.rowActive]}
                 >
                   <View style={styles.avatar}>
@@ -236,20 +207,8 @@ export function ChannelPickerModal({
             />
           )}
         </ScrollView>
-
-        <View style={styles.footer}>
-          <Text style={styles.footerText}>
-            {draft.size === 0
-              ? 'Nothing selected yet'
-              : `${draft.size} chat${draft.size === 1 ? '' : 's'} selected`}
-          </Text>
-          <View style={styles.footerActions}>
-            <Button label="Cancel" variant="ghost" small onPress={onClose} />
-            <Button label="Done" small disabled={draft.size === 0} onPress={commit} />
-          </View>
-        </View>
-      </SafeAreaView>
-    </Modal>
+      </View>
+    </BottomDrawer>
   );
 }
 
@@ -360,18 +319,4 @@ const createStyles = (colors: Palette) =>
       backgroundColor: colors.bg,
       minHeight: 44,
     },
-    footer: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      gap: space(3),
-      paddingHorizontal: space(4),
-      paddingTop: space(3),
-      paddingBottom: space(3),
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopColor: colors.border,
-      backgroundColor: colors.elevated,
-    },
-    footerText: { fontSize: 12, color: colors.muted, flexShrink: 1 },
-    footerActions: { flexDirection: 'row', alignItems: 'center', gap: space(2) },
   });

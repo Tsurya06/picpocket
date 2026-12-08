@@ -1,6 +1,7 @@
 /**
- * Floating glass bottom navigation pill with a real-time scroll-synced jelly
- * indicator (translateX + horizontal stretch peaking mid-swipe) and haptic pop.
+ * Floating glass bottom navigation pill. The indicator springs to the active
+ * tab on the UI thread; the native pager owns the swipe, so no JS scroll value
+ * is written every frame anymore.
  */
 import { memo, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { Animated, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -17,14 +18,12 @@ export interface FloatingTabItem {
 export const FloatingGlassTabBar = memo(function FloatingGlassTabBar({
   tabs,
   activeIndex,
-  scrollX,
-  pageWidth,
+  scrollProgress,
   onSelect,
 }: {
   readonly tabs: readonly FloatingTabItem[];
   readonly activeIndex: number;
-  readonly scrollX: Animated.Value;
-  readonly pageWidth: number;
+  readonly scrollProgress?: Animated.AnimatedAddition;
   readonly onSelect: (index: number) => void;
 }): JSX.Element {
   const styles = useStyles(createStyles);
@@ -33,7 +32,11 @@ export const FloatingGlassTabBar = memo(function FloatingGlassTabBar({
   const [pillWidth, setPillWidth] = useState(0);
 
   // Per-tab icon scale for the subtle spring pop when a tab becomes active.
-  const iconScales = useRef(tabs.map((_, idx) => new Animated.Value(idx === activeIndex ? 1.04 : 1))).current;
+  const iconScales = useRef(
+    tabs.map((_, idx) => new Animated.Value(idx === activeIndex ? 1.04 : 1)),
+  ).current;
+  const indicatorX = useRef(new Animated.Value(activeIndex)).current;
+  const indicatorScale = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
     tabs.forEach((_, idx) => {
@@ -52,46 +55,34 @@ export const FloatingGlassTabBar = memo(function FloatingGlassTabBar({
     });
   }, [activeIndex, iconScales, tabs]);
 
+  useEffect(() => {
+    indicatorX.stopAnimation();
+    Animated.spring(indicatorX, {
+      toValue: activeIndex,
+      stiffness: 380,
+      damping: 30,
+      useNativeDriver: true,
+    }).start();
+
+    // A small settle pulse keeps the pill feeling physical without tracking
+    // every frame of the pager drag on the JS thread.
+    indicatorScale.stopAnimation();
+    indicatorScale.setValue(1.06);
+    Animated.spring(indicatorScale, {
+      toValue: 1,
+      stiffness: 380,
+      damping: 24,
+      useNativeDriver: true,
+    }).start();
+  }, [activeIndex, indicatorScale, indicatorX]);
+
   const innerWidth = Math.max(0, pillWidth - 8);
   const tabWidth = tabs.length > 0 ? innerWidth / tabs.length : 0;
-  const safePageWidth = Math.max(1, pageWidth);
 
-  const { translateX, scaleX, scaleY } = useMemo(() => {
-    const progress = Animated.divide(scrollX, safePageWidth);
-    const tx = progress.interpolate({
-      inputRange: tabs.map((_, i) => i),
-      outputRange: tabs.map((_, i) => i * tabWidth),
-      extrapolate: 'clamp',
-    });
-
-    const stretchInput: number[] = [];
-    const stretchXOutput: number[] = [];
-    const stretchYOutput: number[] = [];
-    for (let i = 0; i < tabs.length; i += 1) {
-      stretchInput.push(i);
-      stretchXOutput.push(1.0);
-      stretchYOutput.push(1.0);
-      if (i < tabs.length - 1) {
-        stretchInput.push(i + 0.5);
-        stretchXOutput.push(1.18);
-        stretchYOutput.push(0.92);
-      }
-    }
-
-    return {
-      translateX: tx,
-      scaleX: progress.interpolate({
-        inputRange: stretchInput,
-        outputRange: stretchXOutput,
-        extrapolate: 'clamp',
-      }),
-      scaleY: progress.interpolate({
-        inputRange: stretchInput,
-        outputRange: stretchYOutput,
-        extrapolate: 'clamp',
-      }),
-    };
-  }, [safePageWidth, scrollX, tabWidth, tabs]);
+  const translateX = useMemo(
+    () => Animated.multiply(scrollProgress ?? indicatorX, tabWidth),
+    [indicatorX, scrollProgress, tabWidth],
+  );
 
   const glassBg =
     mode === 'dark' ? 'rgba(22, 24, 29, 0.90)' : 'rgba(255, 255, 255, 0.92)';
@@ -115,7 +106,11 @@ export const FloatingGlassTabBar = memo(function FloatingGlassTabBar({
               {
                 width: tabWidth,
                 backgroundColor: indicatorBg,
-                transform: [{ translateX }, { scaleX }, { scaleY }],
+                transform: [
+                  { translateX },
+                  { scaleX: indicatorScale },
+                  { scaleY: indicatorScale },
+                ],
               },
             ]}
           />

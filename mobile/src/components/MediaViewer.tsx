@@ -21,6 +21,7 @@ import {
 } from 'react-native';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import Feather from '@expo/vector-icons/Feather';
+import { describeTelegramError } from '../lib/telegram/errors';
 import {
   getCachedOriginalUri,
   getCachedThumbnailUri,
@@ -454,11 +455,16 @@ export function MediaViewer({
     setNote('Saving…');
     try {
       const file = await loadOriginalFile(item);
-      await saveFileToDocuments(file.uri, item.fileName);
-      setNote('Saved to PicPocket folder.');
+      setHdIds((current) => (current.has(item.id) ? current : new Set(current).add(item.id)));
+      const saved = await saveFileToDocuments(file.uri, item.fileName, item.mimeType);
+      setNote(
+        saved.publicFolder
+          ? 'Saved to Downloads/PicPocket.'
+          : 'Saved in app storage (rebuild APK for Downloads/PicPocket).',
+      );
     } catch (failure) {
       setNote(null);
-      setError(failure instanceof Error ? failure.message : 'Could not save this file.');
+      setError(describeTelegramError(failure, 'Could not save this file.'));
     }
   };
 

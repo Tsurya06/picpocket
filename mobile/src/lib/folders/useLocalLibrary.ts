@@ -10,6 +10,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Directory } from 'expo-file-system';
 import { listFolderFiles } from '../db';
+import { describeTelegramError, isNetworkError } from '../telegram/errors';
+import {
+  finishUploadNotification,
+  startUploadNotification,
+  updateUploadNotification,
+} from '../media/uploadNotification';
 import { scanFolder } from './scan';
 import { uploadFolderFile } from './sync';
 import type { FolderFile, FolderRef } from './types';
@@ -237,7 +243,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
           }
         } catch (failure) {
           if (alive && !controller.signal.aborted) {
-            setError(failure instanceof Error ? failure.message : 'Could not read the folders.');
+            setError(describeTelegramError(failure, 'Could not read the folders.'));
           }
         } finally {
           if (alive) setLoading(false);
@@ -253,10 +259,14 @@ export function useLocalLibrary(options: Options): LocalLibrary {
   }, [channelId, enabled, folderKey, revision, token]);
 
   const uploadOne = useCallback(
-    async (photo: LocalPhoto, controller: AbortController): Promise<boolean> => {
+    async (
+      photo: LocalPhoto,
+      controller: AbortController,
+      onFileProgress?: (fraction: number) => void,
+    ): Promise<'ok' | 'failed' | 'offline'> => {
       if (!channelId) {
         setError('Pick a channel in Settings first.');
-        return false;
+        return 'failed';
       }
       setUploadingId(photo.id);
       try {
@@ -266,7 +276,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
           file: photo.file,
           encrypt,
           signal: controller.signal,
-          onFraction: () => undefined,
+          onFraction: (fraction) => onFileProgress?.(fraction),
         });
         if (aliveRef.current) {
           setItems((current) => {
@@ -278,12 +288,17 @@ export function useLocalLibrary(options: Options): LocalLibrary {
           });
         }
         onUploaded(photo, messageId, takenAt);
-        return true;
+        return 'ok';
       } catch (failure) {
+        const offline = isNetworkError(failure);
         if (aliveRef.current && !controller.signal.aborted) {
-          setError(failure instanceof Error ? failure.message : 'Upload failed.');
+          setError(
+            offline
+              ? 'Internet disconnected — remaining photos stayed queued.'
+              : describeTelegramError(failure, 'Upload failed. Please try again.'),
+          );
         }
-        return false;
+        return offline ? 'offline' : 'failed';
       } finally {
         if (aliveRef.current) setUploadingId(null);
       }
@@ -294,44 +309,78 @@ export function useLocalLibrary(options: Options): LocalLibrary {
   const upload = useCallback(
     (photo: LocalPhoto): void => {
       if (uploadingRef.current || photo.uploaded) return;
+      if (!channelId) {
+        setError('Pick a channel in Settings first.');
+        return;
+      }
       const controller = new AbortController();
       abortRef.current = controller;
       uploadingRef.current = true;
-      void uploadOne(photo, controller).finally(() => {
+      const notification = startUploadNotification('Backing up photo', photo.file.name);
+      void uploadOne(photo, controller, (fraction) =>
+        updateUploadNotification(notification, 'Backing up photo', photo.file.name, fraction * 100, 100),
+      ).finally(() => {
+        finishUploadNotification(notification);
         uploadingRef.current = false;
         abortRef.current = null;
       });
     },
-    [uploadOne],
+    [channelId, uploadOne],
   );
 
   const uploadAll = useCallback((): void => {
     if (uploadingRef.current) return;
+    if (!channelId) {
+      setError('Pick a channel in Settings first.');
+      return;
+    }
     const todo = itemsRef.current.filter((item) => !item.uploaded);
     if (todo.length === 0) return;
     const controller = new AbortController();
     abortRef.current = controller;
     uploadingRef.current = true;
+    const notification = startUploadNotification(
+      `Backing up ${todo.length} ${todo.length === 1 ? 'photo' : 'photos'}`,
+      todo[0]?.file.name ?? 'Uploading…',
+    );
     setBatchProgress({ done: 0, total: todo.length });
     void (async () => {
       try {
         for (let index = 0; index < todo.length; index += 1) {
           const photo = todo[index];
           if (!photo || controller.signal.aborted) break;
-          const ok = await uploadOne(photo, controller);
-          if (!ok && controller.signal.aborted) break;
+          const status = await uploadOne(photo, controller, (fraction) =>
+            updateUploadNotification(
+              notification,
+              `Backing up ${index + 1} of ${todo.length}`,
+              photo.file.name,
+              (index + fraction) * 100,
+              todo.length * 100,
+            ),
+          );
+          if (status === 'offline' || (status !== 'ok' && controller.signal.aborted)) break;
+          if (status !== 'ok') continue;
           if (aliveRef.current) {
             setBatchProgress({ done: index + 1, total: todo.length });
           }
+          updateUploadNotification(
+            notification,
+            `Backing up ${index + 1} of ${todo.length}`,
+            photo.file.name,
+            (index + 1) * 100,
+            todo.length * 100,
+            true,
+          );
           if (index + 1 < todo.length) await sleep(PAUSE_MS);
         }
       } finally {
+        finishUploadNotification(notification);
         uploadingRef.current = false;
         abortRef.current = null;
         if (aliveRef.current) setBatchProgress(null);
       }
     })();
-  }, [uploadOne]);
+  }, [channelId, uploadOne]);
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 

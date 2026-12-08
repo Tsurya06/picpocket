@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getChannelKeyRow, getJsonSetting, putChannelKeyRow, setJsonSetting } from '../lib/db';
 import type { PassphraseWrap, VaultRecovery } from '../lib/crypto/recovery';
 import { vault } from '../lib/crypto/vault';
+import { describeTelegramError } from '../lib/telegram/errors';
 import { telegramService } from '../lib/telegram/service';
 
 export type ChannelVaultState = 'checking' | 'ready' | 'locked';
@@ -35,9 +36,7 @@ interface VaultProfile {
 }
 
 const describe = (failure: unknown): string =>
-  failure instanceof Error && failure.message
-    ? failure.message
-    : 'Something went wrong reading this channel.';
+  describeTelegramError(failure, 'Could not read this channel right now.');
 
 export function useChannelVaults(options: {
   readonly channelIds: readonly string[];
@@ -294,6 +293,7 @@ export function useChannelVaults(options: {
         }
 
         const seen = new Set<string>();
+        let unlockedAny = false;
         for (const candidate of candidates) {
           const key = `${candidate.saltB64}:${candidate.verifierB64}`;
           if (seen.has(key)) continue;
@@ -307,13 +307,16 @@ export function useChannelVaults(options: {
               candidate.passphraseWrap,
             );
             await putChannelKeyRow({ channelId, ...candidate });
-            readyRef.current.add(channelId);
-            mark(channelId, 'ready');
-            setVersion((value) => value + 1);
-            return true;
+            unlockedAny = true;
           } catch {
             // Belongs to another vault; try the next header.
           }
+        }
+        if (unlockedAny) {
+          readyRef.current.add(channelId);
+          mark(channelId, 'ready');
+          setVersion((value) => value + 1);
+          return true;
         }
 
         setError('That passphrase does not unlock this channel.');

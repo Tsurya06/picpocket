@@ -4,7 +4,6 @@
  */
 import { useState, type JSX } from 'react';
 import {
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -13,7 +12,6 @@ import {
   View,
 } from 'react-native';
 import DateTimePicker, { type DateTimePickerEvent } from '@react-native-community/datetimepicker';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Feather from '@expo/vector-icons/Feather';
 import type { FolderSchedule } from '../lib/folders/schedule';
 import type { FolderSyncController } from '../lib/folders/useFolderSync';
@@ -21,6 +19,7 @@ import { normalizeSyncTime } from '../lib/schedule';
 import { NativeIge } from '../../modules/native-ige';
 import { useStyles, useTheme, type Palette } from '../theme';
 import { Chip, Row, Segmented, Toggle } from '../ui';
+import { BottomDrawer } from './BottomDrawer';
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
@@ -45,7 +44,6 @@ export function BackupSettingsSheet({
 }): JSX.Element {
   const styles = useStyles(createStyles);
   const { mode, palette } = useTheme();
-  const insets = useSafeAreaInsets();
   const [timePickerOpen, setTimePickerOpen] = useState(false);
 
   const { settings, error, chooseFolder, removeFolder, saveSchedule } = controller;
@@ -80,24 +78,12 @@ export function BackupSettingsSheet({
   };
 
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="slide"
-      statusBarTranslucent
-      navigationBarTranslucent
-      onRequestClose={onClose}
-    >
-      <View style={styles.backdrop}>
-        <Pressable style={styles.dismissArea} onPress={onClose} />
-        <View
-          style={[
-            styles.sheet,
-            { paddingBottom: Math.max(insets.bottom, 16) + 8 },
-          ]}
-        >
-          <View style={styles.handle} />
-          <Text style={styles.title}>Backup settings</Text>
+    <BottomDrawer visible={visible} onClose={onClose} initialHeightRatio={0.56} maxHeightRatio={0.88}>
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={styles.sheet}
+      >
+        <Text style={styles.title}>Backup settings</Text>
 
           <ScrollView
             horizontal
@@ -151,6 +137,21 @@ export function BackupSettingsSheet({
               }}
             />
             {error ? <Text style={styles.errorText}>{error}</Text> : null}
+            {optimisticAuto &&
+            Platform.OS === 'android' &&
+            NativeIge?.canOpenAutostartSettings?.() ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => NativeIge?.openAutostartSettings?.()}
+                style={({ pressed }) => [styles.autostartRow, pressed && { opacity: 0.7 }]}
+              >
+                <Feather name="zap" size={14} color={palette.accent} />
+                <Text style={styles.autostartText}>
+                  Allow Autostart so backup runs even after app is killed
+                </Text>
+                <Feather name="chevron-right" size={14} color={palette.muted} />
+              </Pressable>
+            ) : null}
           </View>
 
           <View style={styles.scheduleRow}>
@@ -208,35 +209,18 @@ export function BackupSettingsSheet({
               ) : null}
             </View>
           ) : null}
-        </View>
-      </View>
-    </Modal>
+      </ScrollView>
+    </BottomDrawer>
   );
 }
 
 const createStyles = (colors: Palette) =>
   StyleSheet.create({
-    backdrop: {
-      flex: 1,
-      justifyContent: 'flex-end',
-      backgroundColor: 'rgba(0, 0, 0, 0.55)',
-    },
-    dismissArea: { flex: 1 },
     sheet: {
-      backgroundColor: colors.surface,
-      borderTopLeftRadius: 20,
-      borderTopRightRadius: 20,
       paddingHorizontal: 20,
-      paddingTop: 10,
+      paddingTop: 4,
+      paddingBottom: 12,
       gap: 16,
-    },
-    handle: {
-      alignSelf: 'center',
-      width: 36,
-      height: 4,
-      borderRadius: 2,
-      backgroundColor: 'rgba(255, 255, 255, 0.18)',
-      marginBottom: 4,
     },
     title: {
       fontSize: 19,
@@ -285,6 +269,21 @@ const createStyles = (colors: Palette) =>
       fontSize: 12,
       color: colors.danger,
       paddingTop: 2,
+    },
+    autostartRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      marginTop: 6,
+      paddingHorizontal: 12,
+      paddingVertical: 9,
+      borderRadius: 10,
+      backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    },
+    autostartText: {
+      flex: 1,
+      fontSize: 12,
+      color: colors.muted,
     },
     divider: {
       height: StyleSheet.hairlineWidth,

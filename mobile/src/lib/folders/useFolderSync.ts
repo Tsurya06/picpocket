@@ -8,6 +8,7 @@ import { AppState, PermissionsAndroid, Platform } from 'react-native';
 import { Directory } from 'expo-file-system';
 import { useVault } from '../../state/VaultProvider';
 import { clearFolderFiles } from '../db';
+import { describeTelegramError, isNetworkError } from '../telegram/errors';
 import { setFolderSyncBackgroundEnabled } from './background';
 import { isFolderSyncDue, nextScheduledAt, type FolderSchedule } from './schedule';
 import { NativeIge } from '../../../modules/native-ige';
@@ -81,9 +82,7 @@ export interface FolderSyncController {
 }
 
 const describe = (failure: unknown): string =>
-  failure instanceof Error && failure.message
-    ? failure.message
-    : 'Something went wrong. Please try again.';
+  describeTelegramError(failure, 'Something went wrong. Please try again.');
 
 export function useFolderSync(options: {
   readonly channelId: string | null;
@@ -91,7 +90,7 @@ export function useFolderSync(options: {
   /** Gets what just uploaded, so the grid can show it without a refetch. */
   readonly onSynced: (uploaded: readonly FolderUploaded[]) => void;
 }): FolderSyncController {
-  const { stage, account } = useVault();
+  const { stage, account, offline } = useVault();
   const [settings, setSettings] = useState<FolderSyncSettings>(DEFAULT_FOLDER_SYNC_SETTINGS);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -106,6 +105,7 @@ export function useFolderSync(options: {
     settingsRef.current = settings;
   }, [settings]);
   const runningRef = useRef(false);
+  const pendingResumeRef = useRef(false);
   const stoppedManuallyRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const { channelId, encrypt, onSynced } = options;
@@ -174,6 +174,7 @@ export function useFolderSync(options: {
         // A run keeps going only for folders that are still in the settings.
         isFolderWanted: (uri) => settingsRef.current.folders.some((entry) => entry.uri === uri),
         signal: controller.signal,
+        onUploaded: (item) => onSynced([item]),
         onProgress: (next) => {
           if (NativeIge?.isSyncPaused()) {
             controller.abort();
@@ -192,7 +193,7 @@ export function useFolderSync(options: {
             lastProgressAt = now;
             setProgress(next);
           }
-          if (next.phase === 'uploading' && next.total > 0) {
+          if (!silent && next.phase === 'uploading' && next.total > 0) {
             NativeIge?.showSyncNotification(
               `Backing up (${Math.min(next.done + 1, next.total)}/${next.total})`,
               next.currentName || 'Uploading…',
@@ -204,7 +205,14 @@ export function useFolderSync(options: {
         },
       });
       if (controller.signal.aborted) return;
-      NativeIge?.hideSyncNotification();
+      if (!silent) NativeIge?.hideSyncNotification();
+      if (result.pausedOffline) {
+        pendingResumeRef.current = true;
+        setError(null);
+        setNotice('Waiting for internet — backup will resume where it left off.');
+        return;
+      }
+      pendingResumeRef.current = false;
       const note = describeFolderSyncResult(result);
       const next = await patchFolderSyncSettings({
         lastSyncAt: Date.now(),
@@ -212,11 +220,16 @@ export function useFolderSync(options: {
       });
       setSettings(next);
       if (result.uploaded > 0 || result.failed > 0) setNotice(note);
-      if (result.uploaded > 0) onSynced(result.uploadedItems);
     } catch (failure) {
       if (!controller.signal.aborted) {
-        NativeIge?.hideSyncNotification();
-        setError(describe(failure));
+        if (!silent) NativeIge?.hideSyncNotification();
+        if (isNetworkError(failure)) {
+          pendingResumeRef.current = true;
+          setError(null);
+          setNotice('Waiting for internet — backup will resume where it left off.');
+        } else {
+          setError(describe(failure));
+        }
       }
     } finally {
       if (abortRef.current === controller) {
@@ -224,10 +237,17 @@ export function useFolderSync(options: {
         runningRef.current = false;
         setProgress(null);
         setBusy(false);
-        if (!NativeIge?.isSyncPaused()) NativeIge?.hideSyncNotification();
+        if (!silent && !NativeIge?.isSyncPaused()) NativeIge?.hideSyncNotification();
       }
     }
   }, [account, channelId, encrypt, onSynced]);
+
+  useEffect(() => {
+    if (stage !== 'ready' || !account || offline) return;
+    if (!pendingResumeRef.current || runningRef.current) return;
+    pendingResumeRef.current = false;
+    void run(true);
+  }, [account, offline, run, stage]);
 
   // Re-arm native AlarmManager / MediaObserver whenever the app opens with autoSync on,
   // or turn autoSync off if background battery permission was revoked in Android Settings.

@@ -2,7 +2,9 @@
  * Local cache for gallery previews and originals, kept in the app cache folder
  * so a tile never talks to Telegram twice.
  */
+import { Platform, ToastAndroid } from 'react-native';
 import { Directory, File, Paths } from 'expo-file-system';
+import { NativeIge } from '../../../modules/native-ige';
 import { vault } from '../crypto/vault';
 import { telegramService } from '../telegram/service';
 import type { MediaItem } from './types';
@@ -272,8 +274,22 @@ export async function clearMediaCache(): Promise<void> {
 export async function saveFileToDocuments(
   sourceUri: string,
   fileName: string,
-): Promise<string> {
+  mimeType = 'image/jpeg',
+): Promise<{ path: string; publicFolder: boolean }> {
+  const name = safeName(fileName);
+  const safeMime = mimeType || 'application/octet-stream';
+
+  if (Platform.OS === 'android' && typeof NativeIge?.saveToPublicFolder === 'function') {
+    const saved = await NativeIge.saveToPublicFolder(sourceUri, name, safeMime);
+    ToastAndroid.show('Saved to Downloads/PicPocket', ToastAndroid.SHORT);
+    return { path: saved, publicFolder: true };
+  }
+
   const source = new File(sourceUri);
   const bytes = new Uint8Array(await source.arrayBuffer());
-  return writeFile(dir(Paths.document, 'PicPocket'), safeName(fileName), bytes);
+  const saved = await writeFile(dir(Paths.document, 'PicPocket'), name, bytes);
+  if (Platform.OS === 'android') {
+    ToastAndroid.show('Saved in app storage (rebuild APK for Downloads/PicPocket)', ToastAndroid.SHORT);
+  }
+  return { path: saved, publicFolder: false };
 }

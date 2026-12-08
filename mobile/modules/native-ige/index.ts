@@ -22,6 +22,8 @@ interface NativeIgeInterface {
     paused: boolean,
   ): void;
   hideSyncNotification(): void;
+  showUploadNotification(title: string, body: string, done: number, total: number): void;
+  hideUploadNotification(): void;
   isSyncPaused(): boolean;
   setSyncPaused(paused: boolean): void;
   setMediaObserverEnabled(enabled: boolean): void;
@@ -30,6 +32,10 @@ interface NativeIgeInterface {
   cancelScheduledSync(): void;
   isBatteryOptimizationIgnored(): boolean;
   requestIgnoreBatteryOptimizations(): boolean;
+  canOpenAutostartSettings?(): boolean;
+  openAutostartSettings?(): boolean;
+  saveToPublicFolder?(sourceUri: string, fileName: string, mimeType: string): Promise<string>;
+  getFileFacts?(uri: string): Promise<{ size: number; modifiedAt: number; takenAt: number } | null>;
   tcpConnect(host: string, port: number, timeoutMs: number): Promise<number>;
   tcpRead(id: number, maxBytes: number): Promise<Uint8Array>;
   tcpWrite(id: number, data: Uint8Array): Promise<void>;

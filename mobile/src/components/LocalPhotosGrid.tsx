@@ -14,13 +14,13 @@ import {
   ActivityIndicator,
   Animated,
   FlatList,
-  Image,
   Pressable,
   RefreshControl,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { Image } from 'expo-image';
 import Feather from '@expo/vector-icons/Feather';
 import { space, useStyles, useTheme, type Palette } from '../theme';
 import { GALLERY_GAP } from '../lib/media/grouping';
@@ -86,7 +86,11 @@ const Tile = memo(function Tile({
         <Image
           source={{ uri: photo.file.file.uri }}
           style={styles.image}
-          resizeMode="cover"
+          contentFit="cover"
+          recyclingKey={photo.id}
+          cachePolicy="memory-disk"
+          allowDownscaling
+          transition={0}
           onError={() => setBroken(true)}
         />
       )}

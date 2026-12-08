@@ -36,7 +36,7 @@ interface LibraryContextValue {
 const LibraryContext = createContext<LibraryContextValue | null>(null);
 
 export function LibraryProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  const { selectedChannels, channel, account, encryptUploads } = useVault();
+  const { selectedChannels, channel, account, encryptUploads, refreshChannels } = useVault();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [phoneActive, setPhoneActive] = useState(false);
 
@@ -46,8 +46,17 @@ export function LibraryProvider({ children }: { children: ReactNode }): React.JS
   );
   const enabled = channelIds.length > 0;
 
+  const handleChannelsGone = useCallback(() => {
+    void refreshChannels();
+  }, [refreshChannels]);
+
   const vaults = useChannelVaults({ channelIds, enabled, online: account !== null });
-  const timeline = usePhotoTimeline({ channelIds, enabled, online: account !== null });
+  const timeline = usePhotoTimeline({
+    channelIds,
+    enabled,
+    online: account !== null,
+    onChannelsGone: handleChannelsGone,
+  });
   const reloadTimeline = timeline.reload;
 
   const lastForegroundSyncRef = useRef(0);

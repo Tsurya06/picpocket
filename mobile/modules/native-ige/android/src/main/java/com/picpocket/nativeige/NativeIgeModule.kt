@@ -4,20 +4,34 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.media.ExifInterface
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
+import androidx.core.app.NotificationCompat
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -257,6 +271,18 @@ class NativeIgeModule : Module() {
       Unit
     }
 
+    Function("showUploadNotification") { title: String, body: String, done: Int, total: Int ->
+      appContext.reactContext?.let {
+        UploadForegroundService.start(it, title, body, done, total)
+      }
+      Unit
+    }
+
+    Function("hideUploadNotification") {
+      appContext.reactContext?.let { UploadForegroundService.stop(it) }
+      Unit
+    }
+
     Function("isSyncPaused") {
       appContext.reactContext?.let { isPausedPref(it) } ?: false
     }
@@ -314,6 +340,173 @@ class NativeIgeModule : Module() {
           true
         } catch (_: Throwable) {
           false
+        }
+      }
+    }
+
+    Function("canOpenAutostartSettings") {
+      val ctx = appContext.reactContext ?: return@Function false
+      autostartIntents(ctx).isNotEmpty() || isAggressiveOem()
+    }
+
+    Function("openAutostartSettings") {
+      val ctx = appContext.reactContext ?: return@Function false
+      val host = appContext.currentActivity ?: ctx
+      for (intent in autostartIntents(ctx)) {
+        try {
+          if (appContext.currentActivity == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          host.startActivity(intent)
+          return@Function true
+        } catch (_: Throwable) {
+          // Try next OEM component.
+        }
+      }
+      try {
+        val appInfo = Intent(
+          Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+          Uri.parse("package:${ctx.packageName}"),
+        ).apply {
+          if (appContext.currentActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        host.startActivity(appInfo)
+        true
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    AsyncFunction("saveToPublicFolder") { sourceUri: String, fileName: String, mimeType: String, promise: Promise ->
+      ioPool.execute {
+        val ctx = appContext.reactContext
+        if (ctx == null) {
+          promise.reject("NO_CONTEXT", "App context unavailable", null)
+          return@execute
+        }
+        try {
+          val resolver = ctx.contentResolver
+          val openInput = {
+            if (sourceUri.startsWith("content://")) {
+              resolver.openInputStream(Uri.parse(sourceUri))
+            } else {
+              val path = if (sourceUri.startsWith("file://")) Uri.parse(sourceUri).path else sourceUri
+              if (path != null) FileInputStream(File(path)) else null
+            }
+          }
+
+          val safeMime = if (mimeType.isNotBlank()) mimeType else "application/octet-stream"
+
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/PicPocket"
+            val values = ContentValues().apply {
+              put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+              put(MediaStore.MediaColumns.MIME_TYPE, safeMime)
+              put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+              put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val destUri = resolver.insert(collection, values)
+              ?: throw IllegalStateException("Could not create MediaStore entry")
+            try {
+              openInput().use { input ->
+                if (input == null) throw IllegalStateException("Could not open source file")
+                resolver.openOutputStream(destUri).use { output ->
+                  if (output == null) throw IllegalStateException("Could not open destination stream")
+                  input.copyTo(output)
+                }
+              }
+              values.clear()
+              values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+              resolver.update(destUri, values, null, null)
+              showDownloadNotification(ctx, destUri, fileName, safeMime)
+              promise.resolve("$relativePath/$fileName")
+            } catch (t: Throwable) {
+              resolver.delete(destUri, null, null)
+              throw t
+            }
+          } else {
+            val baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val targetDir = File(baseDir, "PicPocket")
+            if (!targetDir.exists()) targetDir.mkdirs()
+            val outFile = File(targetDir, fileName)
+            openInput().use { input ->
+              if (input == null) throw IllegalStateException("Could not open source file")
+              FileOutputStream(outFile).use { output -> input.copyTo(output) }
+            }
+            MediaScannerConnection.scanFile(ctx, arrayOf(outFile.absolutePath), arrayOf(safeMime)) { _, scannedUri ->
+              if (scannedUri != null) {
+                showDownloadNotification(ctx, scannedUri, fileName, safeMime)
+              }
+            }
+            promise.resolve(outFile.absolutePath)
+          }
+        } catch (t: Throwable) {
+          promise.reject("SAVE_FAILED", t.message ?: "Could not save file", t)
+        }
+      }
+    }
+
+    AsyncFunction("getFileFacts") { uriString: String, promise: Promise ->
+      ioPool.execute {
+        val ctx = appContext.reactContext
+        if (ctx == null) {
+          promise.resolve(null)
+          return@execute
+        }
+        try {
+          val uri = Uri.parse(uriString)
+          var size = 0L
+          var modifiedAt = 0L
+          var takenAt = 0L
+
+          if (uriString.startsWith("content://")) {
+            ctx.contentResolver.query(
+              uri,
+              arrayOf(OpenableColumns.SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED),
+              null,
+              null,
+              null,
+            )?.use { cursor ->
+              if (cursor.moveToFirst()) {
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+                val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                if (modIdx >= 0 && !cursor.isNull(modIdx)) modifiedAt = cursor.getLong(modIdx)
+              }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+              try {
+                ctx.contentResolver.openInputStream(uri)?.use { stream ->
+                  takenAt = readExifDateMs(ExifInterface(stream))
+                }
+              } catch (_: Throwable) {
+                // Non-image or stream without EXIF.
+              }
+            }
+          } else {
+            val path = if (uriString.startsWith("file://")) uri.path else uriString
+            if (path != null) {
+              val f = File(path)
+              if (f.exists()) {
+                size = f.length()
+                modifiedAt = f.lastModified()
+                try {
+                  takenAt = readExifDateMs(ExifInterface(path))
+                } catch (_: Throwable) {
+                  // Ignore non-EXIF files.
+                }
+              }
+            }
+          }
+
+          promise.resolve(
+            mapOf(
+              "size" to size.toDouble(),
+              "modifiedAt" to modifiedAt.toDouble(),
+              "takenAt" to takenAt.toDouble(),
+            ),
+          )
+        } catch (_: Throwable) {
+          promise.resolve(null)
         }
       }
     }
@@ -427,5 +620,105 @@ class NativeIgeModule : Module() {
       }
     }
     return out
+  }
+
+  private fun readExifDateMs(exif: ExifInterface): Long {
+    val raw = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+      ?: exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED)
+      ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+      ?: return 0L
+    return try {
+      val fmt = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
+      val parsed = fmt.parse(raw.trim())?.time ?: 0L
+      if (parsed in 631_152_000_000L..System.currentTimeMillis() + 86_400_000L) parsed else 0L
+    } catch (_: Throwable) {
+      0L
+    }
+  }
+
+  private fun showDownloadNotification(
+    context: Context,
+    contentUri: Uri,
+    fileName: String,
+    mimeType: String,
+  ) {
+    try {
+      val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ?: return
+      val channelId = "picpocket_downloads"
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val channel = NotificationChannel(
+          channelId,
+          "Saved files",
+          NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+          description = "Shows when photos or files finish saving to Downloads/PicPocket"
+        }
+        manager.createNotificationChannel(channel)
+      }
+      val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(contentUri, mimeType)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      val notificationId = 4300 + ((System.currentTimeMillis() and 0x7fff).toInt())
+      val pending = PendingIntent.getActivity(
+        context,
+        notificationId,
+        viewIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      val notification = NotificationCompat.Builder(context, channelId)
+        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setContentTitle("Saved to Downloads/PicPocket")
+        .setContentText("$fileName · Tap to open")
+        .setContentIntent(pending)
+        .setAutoCancel(true)
+        .build()
+      manager.notify(notificationId, notification)
+    } catch (_: Throwable) {
+      // Missing POST_NOTIFICATIONS permission must not fail the file save.
+    }
+  }
+
+  private fun isAggressiveOem(): Boolean {
+    val maker = Build.MANUFACTURER.lowercase(Locale.US)
+    return maker.contains("xiaomi") ||
+      maker.contains("redmi") ||
+      maker.contains("poco") ||
+      maker.contains("oppo") ||
+      maker.contains("realme") ||
+      maker.contains("oneplus") ||
+      maker.contains("vivo") ||
+      maker.contains("iqoo") ||
+      maker.contains("samsung") ||
+      maker.contains("huawei") ||
+      maker.contains("honor")
+  }
+
+  private fun autostartIntents(context: Context): List<Intent> {
+    val candidates = listOf(
+      ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+      ComponentName("com.letv.android.letvsafe", "com.letv.android.letvsafe.AutobootManageActivity"),
+      ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+      ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"),
+      ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+      ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"),
+      ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity"),
+      ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
+      ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"),
+      ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"),
+      ComponentName("com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity"),
+      ComponentName("com.asus.mobilemanager", "com.asus.mobilemanager.entry.FunctionActivity"),
+    )
+    val pm = context.packageManager
+    val resolved = mutableListOf<Intent>()
+    for (component in candidates) {
+      val intent = Intent().setComponent(component)
+      if (pm.resolveActivity(intent, 0) != null) {
+        resolved.add(intent)
+      }
+    }
+    return resolved
   }
 }

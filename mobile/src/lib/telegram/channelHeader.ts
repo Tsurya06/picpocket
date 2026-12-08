@@ -20,6 +20,12 @@ export const CHANNEL_HEADER_WARNING =
 export const CHANNEL_DESCRIPTION_WARNING =
   '🔐 PicPocket Vault Key — DO NOT DELETE. Needed to unlock your encrypted photos.';
 
+export const SAVED_HEADER_WARNING =
+  '⚠️ PicPocket Backup Key — DO NOT DELETE THIS MESSAGE\n\n' +
+  'PicPocket uses this message to recognize your vault when you reinstall the app or sign in on a new phone.\n' +
+  '• Your photos stay 100% private — nobody can open them without your passphrase or 24 recovery words.\n' +
+  '• If you delete this message and also delete your channels, a new phone will ask to set up a new vault.';
+
 const CHANNEL_DESCRIPTION_SHORT_WARNING = '🔐 DO NOT DELETE (PicPocket Key)';
 const TELEGRAM_DESCRIPTION_MAX = 255;
 
@@ -28,6 +34,9 @@ const encodeHeaderToken = (header: ChannelHeader): string =>
 
 export const channelHeaderCaption = (header: ChannelHeader): string =>
   `${CHANNEL_HEADER_WARNING}\n\n${encodeHeaderToken(header)}`;
+
+export const savedVaultHeaderCaption = (header: ChannelHeader): string =>
+  `${SAVED_HEADER_WARNING}\n\n${encodeHeaderToken(header)}`;
 
 /**
  * Telegram caps channel descriptions at 255 characters. If the full header
