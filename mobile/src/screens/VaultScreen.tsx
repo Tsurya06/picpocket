@@ -27,12 +27,15 @@ import {
 } from 'react-native';
 import { Image } from 'expo-image';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { File } from 'expo-file-system';
 import Feather from '@expo/vector-icons/Feather';
+import { BackupSettingsSheet } from '../components/BackupSettingsSheet';
 import { ChannelVaultBanner } from '../components/ChannelVaultBanner';
 import { describeTelegramError } from '../lib/telegram/errors';
+import { extractFilenameTakenAt } from '../lib/media/exifDate';
 import { DateFilter } from '../components/DateFilter';
 import { MediaViewer } from '../components/MediaViewer';
-import { deleteMediaItems } from '../lib/media/deletion';
+import { deleteMediaItems, sweepOrphanChannelPreviews } from '../lib/media/deletion';
 import type { DeleteProgress } from '../lib/media/deleteRunner';
 import {
   getCachedThumbnailUri,
@@ -46,7 +49,10 @@ import {
   groupTimeline,
   humanDayLabel,
   monthLabel,
+  rowHeight,
+  DAY_ROW,
   GALLERY_GAP,
+  MONTH_ROW,
   type GalleryRow,
 } from '../lib/media/grouping';
 import type { MediaItem } from '../lib/media/types';
@@ -130,36 +136,42 @@ const MediaTile = memo(function MediaTile({
   height,
   selected,
   selecting,
+  uploading,
   online,
   onOpen,
   onLongPress,
   onToggleSelect,
+  onUpload,
 }: {
   item: MediaItem;
   width: number;
   height: number;
   selected: boolean;
   selecting: boolean;
+  uploading: boolean;
   online: boolean;
   onOpen: (item: MediaItem) => void;
   onLongPress: (item: MediaItem) => void;
   onToggleSelect: (item: MediaItem) => void;
+  onUpload?: (item: MediaItem) => void;
 }): JSX.Element {
   const styles = useStyles(createStyles);
   const { palette } = useTheme();
-  const [uri, setUri] = useState<string | null>(() => getCachedThumbnailUri(item));
+  const [uri, setUri] = useState<string | null>(() =>
+    item.localOnly && item.localUri ? item.localUri : getCachedThumbnailUri(item),
+  );
   const [failed, setFailed] = useState(false);
   const longPressed = useRef(false);
 
   const [prevId, setPrevId] = useState(item.id);
   if (prevId !== item.id) {
     setPrevId(item.id);
-    setUri(getCachedThumbnailUri(item));
+    setUri(item.localOnly && item.localUri ? item.localUri : getCachedThumbnailUri(item));
     setFailed(false);
   }
 
   useEffect(() => {
-    if (uri || !item.hasThumb) return;
+    if (item.localOnly || uri || !item.hasThumb) return;
     let alive = true;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     const attempt = (allowRetry: boolean): void => {
@@ -214,8 +226,8 @@ const MediaTile = memo(function MediaTile({
     >
       {uri ? (
         <Image
+          key={`${item.id}:${uri}`}
           source={{ uri }}
-          recyclingKey={item.id}
           cachePolicy="memory-disk"
           contentFit="cover"
           allowDownscaling
@@ -241,6 +253,23 @@ const MediaTile = memo(function MediaTile({
             <Feather name="check" size={13} color={palette.accentInk} />
           </View>
         </>
+      ) : null}
+
+      {item.localOnly ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Upload ${item.fileName}`}
+          hitSlop={8}
+          disabled={uploading}
+          onPress={() => onUpload?.(item)}
+          style={styles.uploadBadge}
+        >
+          {uploading ? (
+            <ActivityIndicator size="small" color="#ffffff" />
+          ) : (
+            <Feather name="upload-cloud" size={11} color="#ffffff" />
+          )}
+        </Pressable>
       ) : null}
 
       {item.kind === 'video' ? (
@@ -285,9 +314,27 @@ function GroupCheck({
   );
 }
 
-export const VaultScreen = memo(function VaultScreen(): JSX.Element {
+export const VaultScreen = memo(function VaultScreen({
+  active = true,
+  onOpenSettings,
+}: {
+  readonly active?: boolean;
+  readonly onOpenSettings?: () => void;
+}): JSX.Element {
   const { selectedChannels, channel, account, avatarUri, offline, retryConnection } = useVault();
-  const { enabled, vaults, timeline, localLibrary, setPickerOpen } = useLibrary();
+  const {
+    enabled,
+    vaults,
+    timeline,
+    folderSync,
+    localLibrary,
+    setPickerOpen,
+    activatePhoneLibrary,
+  } = useLibrary();
+
+  useEffect(() => {
+    if (active) activatePhoneLibrary();
+  }, [active, activatePhoneLibrary]);
   const { palette } = useTheme();
   const styles = useStyles(createStyles);
   const insets = useSafeAreaInsets();
@@ -302,7 +349,9 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
   const [deleteProgress, setDeleteProgress] = useState<DeleteProgress | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [backupOpen, setBackupOpen] = useState(false);
   const [viewerId, setViewerId] = useState<string | null>(null);
+  const [fallbackTakenAt] = useState(() => Date.now());
   const deleteAbort = useRef<AbortController | null>(null);
   const prefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rowsRef = useRef<GalleryRow[]>([]);
@@ -323,7 +372,46 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
   }
 
   const selecting = selectedIds.size > 0;
-  const items = timeline.items;
+  const items = useMemo(() => {
+    const baseNameOf = (name: string): string =>
+      name.replace(/\.[^.]+$/, '').trim().toLowerCase();
+    const vaultBaseNames = new Set<string>();
+    for (const entry of timeline.items) {
+      vaultBaseNames.add(baseNameOf(entry.fileName));
+    }
+    const localOnly: MediaItem[] = [];
+    for (const photo of localLibrary.items) {
+      if (photo.uploaded) continue;
+      if (vaultBaseNames.has(baseNameOf(photo.file.name))) continue;
+      localOnly.push({
+        id: `local:${photo.id}`,
+        channelId: '__local__',
+        channelTitle: photo.folderName,
+        messageId: 0,
+        kind:
+          photo.file.kind === 'video'
+            ? 'video'
+            : photo.file.kind === 'file'
+              ? 'file'
+              : 'photo',
+        source: 'direct',
+        takenAt:
+          photo.file.modifiedAt ||
+          extractFilenameTakenAt(photo.file.name) ||
+          fallbackTakenAt,
+        fileName: photo.file.name,
+        mimeType: photo.file.mime,
+        size: photo.file.size,
+        width: 0,
+        height: 0,
+        hasThumb: photo.file.kind !== 'file',
+        localOnly: true,
+        localUri: photo.file.file.uri,
+      });
+    }
+    if (localOnly.length === 0) return timeline.items;
+    return [...timeline.items, ...localOnly].sort((a, b) => b.takenAt - a.takenAt);
+  }, [fallbackTakenAt, localLibrary.items, timeline.items]);
   const dateFilterActive = Boolean(dateFrom || dateTo);
   const filtering = query.trim().length > 0 || dateFilterActive;
 
@@ -566,6 +654,16 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
     [visible],
   );
 
+  const handleUploadItem = useCallback(
+    (entry: MediaItem) => {
+      if (!entry.localOnly) return;
+      const localId = entry.id.replace(/^local:/, '');
+      const photo = localLibrary.items.find((item) => item.id === localId);
+      if (photo) localLibrary.upload(photo);
+    },
+    [localLibrary],
+  );
+
   const removeItems = useCallback(
     async (
       entries: readonly MediaItem[],
@@ -575,31 +673,76 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
       } = {},
     ): Promise<boolean> => {
       if (entries.length === 0) return false;
-      const result = await deleteMediaItems(entries, items, options);
+      const localEntries = entries.filter((entry) => entry.localOnly && entry.localUri);
+      const vaultEntries = entries.filter((entry) => !entry.localOnly);
+
+      if (localEntries.length > 0) {
+        for (const entry of localEntries) {
+          if (entry.localUri) {
+            try {
+              new File(entry.localUri).delete();
+            } catch {
+              // Best-effort local delete; refresh will reflect actual state.
+            }
+          }
+        }
+        localLibrary.refresh();
+      }
+
+      if (vaultEntries.length === 0) {
+        setNote(
+          `Deleted ${localEntries.length} item${localEntries.length === 1 ? '' : 's'} from your phone.`,
+        );
+        return true;
+      }
+
+      const result = await deleteMediaItems(vaultEntries, timeline.items, options);
       if (result.cancelled) {
         setNote('Deletion cancelled — nothing was removed.');
         return false;
       }
       timeline.removeItems(result.removeIds);
       timeline.updateItems(result.updatedItems);
-      localLibrary.markUnuploaded(entries);
+      localLibrary.markUnuploaded(vaultEntries);
       localLibrary.refresh();
-      if (items.length - result.removeIds.length < 20 && timeline.hasMore) {
+      if (timeline.items.length - result.removeIds.length < 20 && timeline.hasMore) {
         void timeline.loadMore();
+      } else if (!timeline.hasMore) {
+        const removedSet = new Set(result.removeIds);
+        const remaining = timeline.items.filter((entry) => !removedSet.has(entry.id));
+        const affectedChannels = new Set(vaultEntries.map((entry) => entry.channelId));
+        for (const channelId of affectedChannels) {
+          if (!remaining.some((entry) => entry.channelId === channelId)) {
+            void sweepOrphanChannelPreviews(channelId).catch(() => undefined);
+          }
+        }
       }
+      const totalDeleted = result.removeIds.length + localEntries.length;
       setNote(
-        `Deleted ${result.removeIds.length} item${result.removeIds.length === 1 ? '' : 's'} from the channel.`,
+        `Deleted ${totalDeleted} item${totalDeleted === 1 ? '' : 's'}.`,
       );
       return true;
     },
-    [items, localLibrary, timeline],
+    [localLibrary, timeline],
   );
 
   const confirmDelete = useCallback(() => {
     if (selectedItems.length === 0 || bulkBusy) return;
+    const hasLocal = selectedItems.some((item) => item.localOnly);
+    const hasVault = selectedItems.some((item) => !item.localOnly);
+    const title =
+      hasLocal && !hasVault
+        ? `Delete ${selectedItems.length} item${selectedItems.length === 1 ? '' : 's'} from phone?`
+        : `Delete ${selectedItems.length} item${selectedItems.length === 1 ? '' : 's'}?`;
+    const body =
+      hasLocal && !hasVault
+        ? 'These photos are not backed up yet. Deleting them will permanently remove them from your phone.'
+        : hasLocal && hasVault
+          ? 'Backed-up photos will be removed from Telegram. Photos not backed up yet will be permanently deleted from your phone.'
+          : 'They are removed from the channel for everyone and cannot be restored.';
     Alert.alert(
-      `Delete ${selectedItems.length} item${selectedItems.length === 1 ? '' : 's'}?`,
-      'They are removed from the channel for everyone and cannot be restored.',
+      title,
+      body,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -663,6 +806,146 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
   }, [bulkBusy, clearSelection, selectedItems]);
 
   const openViewer = useCallback((item: MediaItem) => setViewerId(item.id), []);
+
+  const rowLayouts = useMemo(() => {
+    const layouts: { length: number; offset: number }[] = new Array(rows.length);
+    let offset = 0;
+    for (let index = 0; index < rows.length; index += 1) {
+      const length = rowHeight(rows[index]);
+      layouts[index] = { length, offset };
+      offset += length;
+    }
+    return layouts;
+  }, [rows]);
+
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<GalleryRow> | null | undefined, index: number) => {
+      const entry = rowLayouts[index];
+      if (entry) return { length: entry.length, offset: entry.offset, index };
+      return { length: 160 + GALLERY_GAP, offset: 0, index };
+    },
+    [rowLayouts],
+  );
+
+  const keyExtractor = useCallback((row: GalleryRow) => row.key, []);
+
+  const { hasMore: timelineHasMore, loadingMore: timelineLoadingMore, loadMore: timelineLoadMore } =
+    timeline;
+  const handleEndReached = useCallback(() => {
+    if (!timelineLoadingMore && timelineHasMore) void timelineLoadMore();
+  }, [timelineHasMore, timelineLoadMore, timelineLoadingMore]);
+
+  const online = account !== null;
+  const flatListExtraData = useMemo(
+    () => ({ selectedIds, online, uploadingId: localLibrary.uploadingId }),
+    [localLibrary.uploadingId, online, selectedIds],
+  );
+
+  const renderRow = useCallback(
+    ({ item: row }: { item: GalleryRow }) => {
+      if (row.kind === 'month') {
+        return (
+          <View style={styles.monthRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${monthLabel(row.takenAt)}, ${collapsed.has(monthKeyOf(row.takenAt)) ? 'collapsed' : 'expanded'}`}
+              onPress={() => toggleCollapsed(monthKeyOf(row.takenAt))}
+              hitSlop={6}
+              style={styles.groupToggle}
+            >
+              <Text style={styles.monthLabel}>{monthLabel(row.takenAt)}</Text>
+              <Feather
+                name={collapsed.has(monthKeyOf(row.takenAt)) ? 'chevron-right' : 'chevron-down'}
+                size={15}
+                color={palette.muted}
+              />
+            </Pressable>
+            <View style={styles.groupSpacer} />
+            {selecting ? (
+              <GroupCheck
+                label={monthLabel(row.takenAt)}
+                state={groupSelection.months.get(monthKeyOf(row.takenAt))}
+                onPress={() => toggleGroupSelection(row.takenAt, 'month')}
+              />
+            ) : null}
+          </View>
+        );
+      }
+      if (row.kind === 'day') {
+        return (
+          <View style={styles.dayRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${humanDayLabel(row.takenAt)}, ${collapsed.has(dayKeyOf(row.takenAt)) ? 'collapsed' : 'expanded'}`}
+              onPress={() => toggleCollapsed(dayKeyOf(row.takenAt))}
+              hitSlop={6}
+              style={styles.groupToggle}
+            >
+              <Text style={styles.dayLabel}>{humanDayLabel(row.takenAt)}</Text>
+            </Pressable>
+            <View style={styles.groupSpacer} />
+            {selecting ? (
+              <GroupCheck
+                label={humanDayLabel(row.takenAt)}
+                state={groupSelection.days.get(dayKeyOf(row.takenAt))}
+                onPress={() => toggleGroupSelection(row.takenAt, 'day')}
+              />
+            ) : null}
+          </View>
+        );
+      }
+      return (
+        <View style={[styles.tileRow, { height: row.height }]}>
+          {row.boxes.map((box, boxIndex) => (
+            <View
+              key={box.item.id}
+              style={{
+                width: box.width,
+                height: row.height,
+                marginRight: boxIndex === row.boxes.length - 1 ? 0 : GALLERY_GAP,
+              }}
+            >
+              <MediaTile
+                item={box.item}
+                width={box.width}
+                height={row.height}
+                selected={selectedIds.has(box.item.id)}
+                selecting={selecting}
+                uploading={
+                  box.item.localOnly === true &&
+                  localLibrary.uploadingId !== null &&
+                  box.item.id === `local:${localLibrary.uploadingId}`
+                }
+                online={online}
+                onOpen={openViewer}
+                onLongPress={startSelection}
+                onToggleSelect={toggleSelected}
+                onUpload={handleUploadItem}
+              />
+            </View>
+          ))}
+        </View>
+      );
+    },
+    [
+      collapsed,
+      groupSelection.days,
+      groupSelection.months,
+      handleUploadItem,
+      localLibrary.uploadingId,
+      online,
+      openViewer,
+      palette.muted,
+      selectedIds,
+      selecting,
+      startSelection,
+      styles,
+      toggleCollapsed,
+      toggleGroupSelection,
+      toggleSelected,
+    ],
+  );
+
   const error = localError ?? timeline.error;
 
   const vaultName =
@@ -720,8 +1003,25 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
 
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Switch vault (${vaultName})`}
-          onPress={() => setPickerOpen(true)}
+          accessibilityLabel="Backup settings"
+          onPress={() => setBackupOpen(true)}
+          style={({ pressed }) => [styles.backupButton, pressed && { opacity: 0.7 }]}
+        >
+          {folderSync.busy ||
+            localLibrary.uploadingId !== null ||
+            localLibrary.batchProgress !== null ? (
+            <ActivityIndicator size="small" color={palette.accent} />
+          ) : localLibrary.pending > 0 ? (
+            <Feather name="upload-cloud" size={18} color={palette.accent} />
+          ) : (
+            <Feather name="check-circle" size={18} color={palette.muted} />
+          )}
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={onOpenSettings ? 'Open Settings' : `Switch vault (${vaultName})`}
+          onPress={() => (onOpenSettings ? onOpenSettings() : setPickerOpen(true))}
           style={({ pressed }) => [styles.avatarButton, pressed && { opacity: 0.7 }]}
         >
           {avatarUri ? (
@@ -742,29 +1042,28 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
         <FlatList
           ref={vaultListRef}
           data={rows}
-          keyExtractor={(row) => row.key}
+          keyExtractor={keyExtractor}
+          getItemLayout={getItemLayout}
           style={styles.listFill}
           contentContainerStyle={styles.list}
-          extraData={`${selectedIds.size}:${account !== null ? 1 : 0}`}
+          extraData={flatListExtraData}
           initialNumToRender={12}
-          maxToRenderPerBatch={10}
-          updateCellsBatchingPeriod={16}
-          windowSize={11}
+          maxToRenderPerBatch={8}
+          updateCellsBatchingPeriod={30}
+          windowSize={15}
           scrollEnabled={!vaultZooming}
           onScroll={vaultZoomOnScroll}
           scrollEventThrottle={16}
           viewabilityConfig={viewabilityConfig}
           onViewableItemsChanged={onViewableItemsChanged}
           onEndReachedThreshold={0.4}
-          onEndReached={() => {
-            if (!timeline.loadingMore && timeline.hasMore) void timeline.loadMore();
-          }}
+          onEndReached={handleEndReached}
           ListHeaderComponent={
             offline ||
-            error ||
-            note ||
-            vaults.lockedIds.length > 0 ||
-            (vaults.settled && timeline.skipped > 0) ? (
+              error ||
+              note ||
+              vaults.lockedIds.length > 0 ||
+              (vaults.settled && timeline.skipped > 0) ? (
               <View style={styles.header}>
                 {offline ? (
                   <>
@@ -798,85 +1097,7 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
               </View>
             ) : undefined
           }
-          renderItem={({ item: row }) => {
-            if (row.kind === 'month') {
-              return (
-                <View style={styles.monthRow}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${monthLabel(row.takenAt)}, ${collapsed.has(monthKeyOf(row.takenAt)) ? 'collapsed' : 'expanded'}`}
-                    onPress={() => toggleCollapsed(monthKeyOf(row.takenAt))}
-                    hitSlop={6}
-                    style={styles.groupToggle}
-                  >
-                    <Text style={styles.monthLabel}>{monthLabel(row.takenAt)}</Text>
-                    <Feather
-                      name={collapsed.has(monthKeyOf(row.takenAt)) ? 'chevron-right' : 'chevron-down'}
-                      size={15}
-                      color={palette.muted}
-                    />
-                  </Pressable>
-                  <View style={styles.groupSpacer} />
-                  {selecting ? (
-                    <GroupCheck
-                      label={monthLabel(row.takenAt)}
-                      state={groupSelection.months.get(monthKeyOf(row.takenAt))}
-                      onPress={() => toggleGroupSelection(row.takenAt, 'month')}
-                    />
-                  ) : null}
-                </View>
-              );
-            }
-            if (row.kind === 'day') {
-              return (
-                <View style={styles.dayRow}>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`${humanDayLabel(row.takenAt)}, ${collapsed.has(dayKeyOf(row.takenAt)) ? 'collapsed' : 'expanded'}`}
-                    onPress={() => toggleCollapsed(dayKeyOf(row.takenAt))}
-                    hitSlop={6}
-                    style={styles.groupToggle}
-                  >
-                    <Text style={styles.dayLabel}>{humanDayLabel(row.takenAt)}</Text>
-                  </Pressable>
-                  <View style={styles.groupSpacer} />
-                  {selecting ? (
-                    <GroupCheck
-                      label={humanDayLabel(row.takenAt)}
-                      state={groupSelection.days.get(dayKeyOf(row.takenAt))}
-                      onPress={() => toggleGroupSelection(row.takenAt, 'day')}
-                    />
-                  ) : null}
-                </View>
-              );
-            }
-            return (
-              <View style={[styles.tileRow, { height: row.height }]}>
-                {row.boxes.map((box, boxIndex) => (
-                  <View
-                    key={box.item.id}
-                    style={{
-                      width: box.width,
-                      height: row.height,
-                      marginRight: boxIndex === row.boxes.length - 1 ? 0 : GALLERY_GAP,
-                    }}
-                  >
-                    <MediaTile
-                      item={box.item}
-                      width={box.width}
-                      height={row.height}
-                      selected={selectedIds.has(box.item.id)}
-                      selecting={selecting}
-                      online={account !== null}
-                      onOpen={openViewer}
-                      onLongPress={startSelection}
-                      onToggleSelect={toggleSelected}
-                    />
-                  </View>
-                ))}
-              </View>
-            );
-          }}
+          renderItem={renderRow}
           ListEmptyComponent={
             timeline.loading || (account === null && enabled && items.length === 0) ? (
               <View style={styles.center}>
@@ -1019,8 +1240,21 @@ export const VaultScreen = memo(function VaultScreen(): JSX.Element {
           onDelete={async (item) => {
             await removeItems([item]);
           }}
+          onUpload={handleUploadItem}
         />
       ) : null}
+
+      <BackupSettingsSheet
+        visible={backupOpen}
+        controller={folderSync}
+        batchProgress={localLibrary.batchProgress}
+        refreshing={localLibrary.loading || timeline.loading}
+        onRefresh={() => {
+          localLibrary.refresh();
+          void timeline.reload();
+        }}
+        onClose={() => setBackupOpen(false)}
+      />
     </Screen>
   );
 });
@@ -1061,6 +1295,25 @@ const createStyles = (colors: Palette) =>
       justifyContent: 'center',
       backgroundColor: colors.surface,
     },
+    backupButton: {
+      width: 38,
+      height: 38,
+      borderRadius: 19,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: colors.surface,
+    },
+    uploadBadge: {
+      position: 'absolute',
+      right: 6,
+      top: 6,
+      width: 22,
+      height: 22,
+      borderRadius: 11,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: 'rgba(0,0,0,0.58)',
+    },
     avatarImage: {
       width: 38,
       height: 38,
@@ -1086,12 +1339,13 @@ const createStyles = (colors: Palette) =>
     header: { gap: space(2.5), paddingHorizontal: 16, paddingTop: space(2), paddingBottom: space(2) },
     offlineRetry: { alignItems: 'flex-start' },
     monthRow: {
+      height: MONTH_ROW,
       flexDirection: 'row',
       alignItems: 'center',
       gap: 8,
       paddingHorizontal: 16,
-      paddingTop: 22,
-      paddingBottom: 8,
+      paddingTop: 18,
+      paddingBottom: 6,
     },
     groupToggle: { flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 },
     groupSpacer: { flex: 1 },
@@ -1103,11 +1357,12 @@ const createStyles = (colors: Palette) =>
     },
     monthLabel: { fontSize: 17, fontWeight: '500', color: colors.ink },
     dayRow: {
+      height: DAY_ROW,
       flexDirection: 'row',
       alignItems: 'center',
       paddingHorizontal: 16,
-      paddingTop: 10,
-      paddingBottom: 6,
+      paddingTop: 4,
+      paddingBottom: 2,
     },
     dayLabel: {
       fontSize: 11,

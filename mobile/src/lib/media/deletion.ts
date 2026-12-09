@@ -123,3 +123,23 @@ export async function deleteMediaItems(
 
   return { removeIds: outcome.removeIds, updatedItems, cancelled: false };
 }
+
+/**
+ * Deletes any orphaned `.preview.bin` messages left in a channel when the user
+ * empties it completely (for example from older failed/interrupted uploads).
+ */
+export async function sweepOrphanChannelPreviews(channelId: string): Promise<void> {
+  if (!telegramService.isConnected) return;
+  let offset = undefined;
+  const orphanIds: number[] = [];
+  for (let pageIndex = 0; pageIndex < 5; pageIndex += 1) {
+    const batch = await telegramService.fetchMediaBatch(channelId, offset ? { offset } : {});
+    if (batch.descriptors.length > 0 || batch.bundles.length > 0) return;
+    for (const thumb of batch.thumbs) orphanIds.push(thumb.messageId);
+    if (!batch.next) break;
+    offset = batch.next;
+  }
+  if (orphanIds.length > 0) {
+    await telegramService.deleteMessages(channelId, orphanIds);
+  }
+}

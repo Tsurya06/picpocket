@@ -63,6 +63,7 @@ export interface FolderSyncProgress {
 
 export interface FolderUploaded {
   readonly messageId: number;
+  readonly thumbMessageId?: number;
   readonly name: string;
   readonly mime: string;
   readonly kind: FolderFileKind;

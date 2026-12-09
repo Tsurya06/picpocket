@@ -76,7 +76,7 @@ async function uploadPhotoOrVideo(
   entry: FolderFile,
   options: OneFolderOptions,
   onFraction: (fraction: number) => void,
-): Promise<{ messageId: number; takenAt: number }> {
+): Promise<{ messageId: number; thumbMessageId?: number; takenAt: number }> {
   const asset: UploadAssetInput = {
     uri: entry.file.uri,
     width: 0,
@@ -95,9 +95,13 @@ async function uploadPhotoOrVideo(
   if (summary.uploaded === 0) {
     throw new Error(summary.failed[0]?.reason ?? 'Upload failed.');
   }
+  const uploadedItem = summary.uploadedItems[0];
   return {
     messageId: summary.messageIds[0] ?? 0,
-    takenAt: summary.uploadedItems[0]?.takenAt ?? (entry.modifiedAt || Date.now()),
+    ...(uploadedItem?.thumbMessageId !== undefined
+      ? { thumbMessageId: uploadedItem.thumbMessageId }
+      : {}),
+    takenAt: uploadedItem?.takenAt ?? (entry.modifiedAt || Date.now()),
   };
 }
 
@@ -213,10 +217,11 @@ async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResul
     reportFile(0);
 
     try {
-      const { messageId, takenAt } =
+      const uploadedResult: { messageId: number; thumbMessageId?: number; takenAt: number } =
         entry.kind === 'file'
           ? await uploadDocument(entry, options, reportFile)
           : await uploadPhotoOrVideo(entry, options, reportFile);
+      const { messageId, thumbMessageId, takenAt } = uploadedResult;
       await putFolderFile(options.folderUri, options.channelId, {
         path: entry.path,
         signature: entry.signature,
@@ -231,6 +236,7 @@ async function syncOneFolder(options: OneFolderOptions): Promise<FolderSyncResul
       if (messageId > 0) {
         const item: FolderUploaded = {
           messageId,
+          ...(thumbMessageId !== undefined ? { thumbMessageId } : {}),
           name: entry.name,
           mime: entry.mime,
           kind: entry.kind,
@@ -356,7 +362,7 @@ export async function uploadFolderFile(options: {
   readonly encrypt: boolean;
   readonly signal?: AbortSignal;
   readonly onFraction?: (fraction: number) => void;
-}): Promise<{ messageId: number; takenAt: number }> {
+}): Promise<{ messageId: number; thumbMessageId?: number; takenAt: number }> {
   const onFraction = options.onFraction ?? ((): void => undefined);
   // Let the frame that started this upload paint before any heavy work: the
   // grid stayed frozen for a beat when a tap went straight into encryption.
@@ -374,10 +380,11 @@ export async function uploadFolderFile(options: {
           signature: `${facts.size}:${facts.modifiedAt}`,
         }
       : options.file;
-  const { messageId, takenAt } =
+  const uploadedResult: { messageId: number; thumbMessageId?: number; takenAt: number } =
     file.kind === 'file'
       ? await uploadDocument(file, options, onFraction)
       : await uploadPhotoOrVideo(file, options, onFraction);
+  const { messageId, thumbMessageId, takenAt } = uploadedResult;
   await putFolderFile(options.folderUri, options.channelId, {
     path: file.path,
     signature: file.signature,
@@ -387,5 +394,9 @@ export async function uploadFolderFile(options: {
     ...(messageId > 0 ? { messageId } : {}),
     uploadedAt: Date.now(),
   });
-  return { messageId, takenAt };
+  return {
+    messageId,
+    ...(thumbMessageId !== undefined ? { thumbMessageId } : {}),
+    takenAt,
+  };
 }

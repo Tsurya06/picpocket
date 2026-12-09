@@ -90,6 +90,9 @@ export function LibraryProvider({ children }: { children: ReactNode }): React.JS
         uploaded.map((entry) =>
           optimisticMediaItem(channel, {
             messageId: entry.messageId,
+            ...(entry.thumbMessageId !== undefined
+              ? { thumbMessageId: entry.thumbMessageId }
+              : {}),
             name: entry.name,
             mime: entry.mime,
             kind: entry.kind,
@@ -117,11 +120,12 @@ export function LibraryProvider({ children }: { children: ReactNode }): React.JS
     encrypt: encryptUploads,
     revision: folderSync.settings.lastSyncAt ?? 0,
     enabled: phoneActive && selectedChannels.length > 0,
-    onUploaded: (photo, messageId, takenAt) => {
+    onUploaded: (photo, messageId, takenAt, thumbMessageId) => {
       if (!channel) return;
       timeline.insertItems([
         optimisticMediaItem(channel, {
           messageId,
+          ...(thumbMessageId !== undefined ? { thumbMessageId } : {}),
           name: photo.file.name,
           mime: photo.file.mime,
           kind: photo.file.kind === 'video' ? 'video' : 'photo',
@@ -138,6 +142,40 @@ export function LibraryProvider({ children }: { children: ReactNode }): React.JS
   const activatePhoneLibrary = useCallback(() => {
     setPhoneActive(true);
   }, []);
+
+  const { reconcileVaultItems } = localLibrary;
+  useEffect(() => {
+    if (
+      account === null ||
+      !channel ||
+      timeline.loading ||
+      timeline.loadingMore ||
+      localLibrary.loading ||
+      localLibrary.items.length === 0
+    ) {
+      return;
+    }
+    const vaultIds = new Set<number>();
+    let minMessageId: number | null = null;
+    for (const item of timeline.items) {
+      if (item.channelId !== channel.id) continue;
+      vaultIds.add(item.messageId);
+      if (minMessageId === null || item.messageId < minMessageId) {
+        minMessageId = item.messageId;
+      }
+    }
+    reconcileVaultItems(vaultIds, minMessageId, !timeline.hasMore);
+  }, [
+    account,
+    channel,
+    localLibrary.items.length,
+    localLibrary.loading,
+    reconcileVaultItems,
+    timeline.hasMore,
+    timeline.items,
+    timeline.loading,
+    timeline.loadingMore,
+  ]);
 
   const value = useMemo<LibraryContextValue>(
     () => ({

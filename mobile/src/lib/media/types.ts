@@ -36,6 +36,9 @@ export interface MediaItem {
   readonly height: number;
   readonly packed?: PackedItemLocation;
   readonly packedThumb?: PackedSlice;
+  /** True for items only on this phone (not yet backed up to Telegram). */
+  readonly localOnly?: boolean;
+  readonly localUri?: string;
 }
 
 export interface MediaBundleEntry {

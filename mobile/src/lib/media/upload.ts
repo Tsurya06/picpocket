@@ -220,6 +220,7 @@ export interface UploadProgress {
 
 export interface UploadedItem {
   readonly messageId: number;
+  readonly thumbMessageId?: number;
   readonly name: string;
   readonly mime: string;
   readonly kind: 'photo' | 'video' | 'file';
@@ -374,10 +375,11 @@ export async function uploadAssets(
           ...(thumb ? { thumbMime: 'image/jpeg' } : {}),
         };
 
+        let thumbMessageId: number | undefined;
         if (thumb) {
           report(name, 0.08);
           await sleep(0);
-          await telegramService.uploadEncrypted({
+          thumbMessageId = await telegramService.uploadEncrypted({
             channelId,
             bytes: vault.encryptBytes(thumb, channelId),
             fileName: `${meta.mid}.preview.bin`,
@@ -385,19 +387,28 @@ export async function uploadAssets(
           });
         }
 
-        await sleep(0);
-        const sealedBody = vault.encryptBytes(bytes, channelId);
-        await sleep(0);
-        const messageId = await telegramService.uploadEncrypted({
-          channelId,
-          bytes: sealedBody,
-          fileName: `${meta.mid}.bin`,
-          caption: vault.encryptMeta(meta, channelId),
-          onProgress: (fraction) => report(name, 0.15 + fraction * 0.85),
-        });
+        let messageId: number;
+        try {
+          await sleep(0);
+          const sealedBody = vault.encryptBytes(bytes, channelId);
+          await sleep(0);
+          messageId = await telegramService.uploadEncrypted({
+            channelId,
+            bytes: sealedBody,
+            fileName: `${meta.mid}.bin`,
+            caption: vault.encryptMeta(meta, channelId),
+            onProgress: (fraction) => report(name, 0.15 + fraction * 0.85),
+          });
+        } catch (err) {
+          if (thumbMessageId !== undefined) {
+            void telegramService.deleteMessages(channelId, [thumbMessageId]).catch(() => undefined);
+          }
+          throw err;
+        }
         messageIds.push(messageId);
         uploadedItems.push({
           messageId,
+          ...(thumbMessageId !== undefined ? { thumbMessageId } : {}),
           name,
           mime,
           kind: isVideo ? 'video' : 'photo',

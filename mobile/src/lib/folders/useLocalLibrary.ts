@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Directory } from 'expo-file-system';
-import { listFolderFiles } from '../db';
+import { deleteFolderFilesByMessageIds, listFolderFiles } from '../db';
 import { describeTelegramError, isNetworkError } from '../telegram/errors';
 import {
   finishUploadNotification,
@@ -27,6 +27,7 @@ export interface LocalPhoto {
   readonly file: FolderFile;
   /** Already in the vault (same path, same size and timestamp). */
   readonly uploaded: boolean;
+  readonly messageId?: number;
 }
 
 export interface LocalUploadProgress {
@@ -46,6 +47,11 @@ export interface LocalLibrary {
   readonly markUnuploaded: (
     deleted: readonly { readonly fileName: string; readonly size: number; readonly localUri?: string }[],
   ) => void;
+  readonly reconcileVaultItems: (
+    vaultMessageIds: ReadonlySet<number>,
+    minMessageId: number | null,
+    complete: boolean,
+  ) => void;
   readonly upload: (photo: LocalPhoto) => void;
   readonly uploadAll: () => void;
   readonly stop: () => void;
@@ -59,7 +65,12 @@ interface Options {
   readonly revision: number;
   readonly enabled: boolean;
   /** Called with the uploaded photo and its new message id. */
-  readonly onUploaded: (photo: LocalPhoto, messageId: number, takenAt?: number) => void;
+  readonly onUploaded: (
+    photo: LocalPhoto,
+    messageId: number,
+    takenAt?: number,
+    thumbMessageId?: number,
+  ) => void;
 }
 
 const PAUSE_MS = 350;
@@ -200,6 +211,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
                 file,
                 uploaded:
                   row !== undefined && row.deletedAt === undefined && row.signature === file.signature,
+                ...(row?.messageId !== undefined ? { messageId: row.messageId } : {}),
               };
             };
             const scan = await scanFolder(new Directory(folder.uri), {
@@ -270,7 +282,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
       }
       setUploadingId(photo.id);
       try {
-        const { messageId, takenAt } = await uploadFolderFile({
+        const { messageId, thumbMessageId, takenAt } = await uploadFolderFile({
           channelId,
           folderUri: photo.folderUri,
           file: photo.file,
@@ -281,13 +293,13 @@ export function useLocalLibrary(options: Options): LocalLibrary {
         if (aliveRef.current) {
           setItems((current) => {
             const next = current.map((entry) =>
-              entry.id === photo.id ? { ...entry, uploaded: true } : entry,
+              entry.id === photo.id ? { ...entry, uploaded: true, messageId } : entry,
             );
             if (lastLoad) lastLoad = { ...lastLoad, items: next };
             return next;
           });
         }
-        onUploaded(photo, messageId, takenAt);
+        onUploaded(photo, messageId, takenAt, thumbMessageId);
         return 'ok';
       } catch (failure) {
         const offline = isNetworkError(failure);
@@ -384,6 +396,39 @@ export function useLocalLibrary(options: Options): LocalLibrary {
 
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
+  const reconcileVaultItems = useCallback(
+    (vaultMessageIds: ReadonlySet<number>, minMessageId: number | null, complete: boolean) => {
+      if (!channelId) return;
+      const missingIds = new Set<string>();
+      const missingMessageIds: number[] = [];
+      for (const photo of itemsRef.current) {
+        if (!photo.uploaded) continue;
+        const mid = photo.messageId;
+        const missing = complete
+          ? mid === undefined || !vaultMessageIds.has(mid)
+          : minMessageId !== null && mid !== undefined && mid >= minMessageId && !vaultMessageIds.has(mid);
+        if (!missing) continue;
+        missingIds.add(photo.id);
+        if (mid !== undefined) missingMessageIds.push(mid);
+      }
+      if (missingIds.size === 0) return;
+
+      setItems((current) => {
+        const next = current.map((photo) =>
+          missingIds.has(photo.id)
+            ? { ...photo, uploaded: false, messageId: undefined }
+            : photo,
+        );
+        if (lastLoad) lastLoad = { ...lastLoad, items: next };
+        return next;
+      });
+      if (missingMessageIds.length > 0) {
+        void deleteFolderFilesByMessageIds(channelId, missingMessageIds).catch(() => undefined);
+      }
+    },
+    [channelId],
+  );
+
   const pending = useMemo(
     () => items.reduce((count, item) => (item.uploaded ? count : count + 1), 0),
     [items],
@@ -399,6 +444,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
       pending,
       refresh,
       markUnuploaded,
+      reconcileVaultItems,
       upload,
       uploadAll,
       stop,
@@ -410,6 +456,7 @@ export function useLocalLibrary(options: Options): LocalLibrary {
       loading,
       markUnuploaded,
       pending,
+      reconcileVaultItems,
       refresh,
       stop,
       upload,

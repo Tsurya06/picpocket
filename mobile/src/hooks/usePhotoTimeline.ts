@@ -49,8 +49,8 @@ export function usePhotoTimeline(options: {
   const [items, setItems] = useState<MediaItem[]>([]);
   /** Mirrors `items` so a page can be cached without another state read. */
   const itemsRef = useRef<MediaItem[]>([]);
-  /** How many items per channel are kept for an offline first paint. */
-  const CACHE_LIMIT = 300;
+  /** How many items per channel are kept in the local SQLite index. */
+  const CACHE_LIMIT = 5000;
 
   const commitItems = useCallback((updater: (current: MediaItem[]) => MediaItem[]): MediaItem[] => {
     const next = updater(itemsRef.current);
@@ -59,14 +59,14 @@ export function usePhotoTimeline(options: {
     return next;
   }, []);
   /**
-   * Caching a page means `JSON.stringify` of a few hundred items plus a SQLite
-   * write. Running that inside the fetch handler stalls the frame that paints
+   * Caching a page means `JSON.stringify` of items plus a SQLite write.
+   * Running that inside the fetch handler stalls the frame that paints
    * the new grid, so it is queued behind the current interaction instead.
    */
   const scheduleCacheWrite = useCallback(
-    (channelId: string, cached: readonly MediaItem[]): void => {
+    (channelId: string, cached: readonly MediaItem[], next?: TimelineOffset | null): void => {
       setTimeout(() => {
-        void saveTimelineCache(channelId, cached).catch(() => undefined);
+        void saveTimelineCache(channelId, cached, next).catch(() => undefined);
       }, 0);
     },
     [],
@@ -118,7 +118,11 @@ export function usePhotoTimeline(options: {
     [],
   );
 
-  const apply = useCallback((results: readonly PageResult[], mode: MergeMode = 'merge') => {
+  const apply = useCallback((
+    results: readonly PageResult[],
+    mode: MergeMode = 'merge',
+    preserveExistingCursors = false,
+  ) => {
     const incoming: MediaItem[] = [];
     const failedChannels: string[] = [];
     const goneChannels: string[] = [];
@@ -140,7 +144,9 @@ export function usePhotoTimeline(options: {
         failedChannels.push(result.channelId);
         if (!firstError) firstError = result.error;
       }
-      cursors.current.set(result.channelId, result.next ?? null);
+      if (!preserveExistingCursors || !cursors.current.has(result.channelId)) {
+        cursors.current.set(result.channelId, result.next ?? null);
+      }
     }
 
     const goneSet = new Set(goneChannels);
@@ -149,17 +155,17 @@ export function usePhotoTimeline(options: {
       return goneSet.size > 0 ? merged.filter((item) => !goneSet.has(item.channelId)) : merged;
     });
 
-    // Keep the newest page per channel so the gallery opens offline, and
-    // immediately wipe stale cache for deleted/inaccessible channels.
+    // Keep the synced index per channel so the gallery opens offline and
+    // resumes pagination from the oldest cached cursor instead of page 1.
     for (const result of results) {
       if (result.channelGone) {
-        scheduleCacheWrite(result.channelId, []);
+        scheduleCacheWrite(result.channelId, [], null);
         continue;
       }
       const cached = next
         .filter((item) => item.channelId === result.channelId)
         .slice(0, CACHE_LIMIT);
-      scheduleCacheWrite(result.channelId, cached);
+      scheduleCacheWrite(result.channelId, cached, cursors.current.get(result.channelId) ?? null);
     }
     setSkipped((current) => (mode === 'merge' ? current + missing : missing));
     setHasMore([...cursors.current.values()].some((cursor) => cursor !== null));
@@ -191,7 +197,7 @@ export function usePhotoTimeline(options: {
 
     const current = generation.current + 1;
     generation.current = current;
-    cursors.current = new Map();
+    if (!silent) cursors.current = new Map();
     busy.current = true;
     // A reload keeps the grid on screen; only a different channel set starts
     // from an empty list. Clearing here made one refresh look like several.
@@ -212,13 +218,19 @@ export function usePhotoTimeline(options: {
       }
       if (channelChanged) {
         const cached = await Promise.all(
-          ids.map(async (id) => ({ id, items: await loadTimelineCache<MediaItem>(id) })),
+          ids.map(async (id) => ({ id, data: await loadTimelineCache<MediaItem>(id) })),
         );
         if (generation.current !== current) return;
         const offline = cached
-          .flatMap((entry) => entry.items)
+          .flatMap((entry) => entry.data.items)
           .sort((a, b) => b.takenAt - a.takenAt);
+        for (const entry of cached) {
+          if (entry.data.next !== undefined) {
+            cursors.current.set(entry.id, entry.data.next);
+          }
+        }
         if (offline.length > 0) commitItems(() => offline);
+        setHasMore([...cursors.current.values()].some((cursor) => cursor !== null));
       }
       // Mark the channel set as painted only after the cache read, so an
       // interrupted first read (Telegram connecting mid-load) still gets its
@@ -256,8 +268,9 @@ export function usePhotoTimeline(options: {
       const results = await Promise.all(ids.map((id) => fetchPage(id)));
       if (generation.current !== current) return;
       // A normal reload replaces the first page (so deletions disappear). The
-      // reconnect refresh merges, because it must not drop cached older pages.
-      apply(results, silent ? 'merge' : 'replace');
+      // reconnect refresh merges, because it must not drop cached older pages
+      // or rewind the oldest pagination cursor back to page 1.
+      apply(results, silent ? 'merge' : 'replace', silent);
       busy.current = false;
       setLoading(false);
     })();
@@ -267,18 +280,42 @@ export function usePhotoTimeline(options: {
 
   const loadMore = useCallback(async () => {
     if (!enabled || !online || busy.current) return;
-    const pending = [...cursors.current.entries()].filter(([, cursor]) => cursor !== null);
+    let pending = [...cursors.current.entries()].filter(([, cursor]) => cursor !== null);
     if (pending.length === 0) return;
 
     const current = generation.current;
     busy.current = true;
     setLoadingMore(true);
     try {
-      const results = await Promise.all(
-        pending.map(([channelId, cursor]) => fetchPage(channelId, cursor ?? undefined)),
-      );
+      const existingIds = new Set(itemsRef.current.map((item) => item.id));
+      const collected: PageResult[] = [];
+      const MAX_EMPTY_HOPS = 4;
+
+      for (let hop = 0; hop < MAX_EMPTY_HOPS && pending.length > 0; hop += 1) {
+        const results = await Promise.all(
+          pending.map(([channelId, cursor]) => fetchPage(channelId, cursor ?? undefined)),
+        );
+        if (generation.current !== current) return;
+        collected.push(...results);
+
+        let gainedNew = false;
+        const nextPending: [string, TimelineOffset | null][] = [];
+        for (const result of results) {
+          if (result.channelGone || result.error) continue;
+          for (const item of result.items) {
+            if (!removedIds.current.has(item.id) && !existingIds.has(item.id)) {
+              existingIds.add(item.id);
+              gainedNew = true;
+            }
+          }
+          if (result.next) nextPending.push([result.channelId, result.next]);
+        }
+        pending = nextPending;
+        if (gainedNew) break;
+      }
+
       if (generation.current !== current) return;
-      apply(results);
+      if (collected.length > 0) apply(collected);
     } finally {
       busy.current = false;
       if (generation.current === current) setLoadingMore(false);
@@ -309,7 +346,11 @@ export function usePhotoTimeline(options: {
     const set = new Set(removing);
     const next = commitItems((current) => current.filter((item) => !set.has(item.id)));
     for (const id of ids) {
-      scheduleCacheWrite(id, next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT));
+      scheduleCacheWrite(
+        id,
+        next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT),
+        cursors.current.get(id) ?? null,
+      );
     }
   }, [CACHE_LIMIT, commitItems, ids, scheduleCacheWrite]);
 
@@ -318,7 +359,11 @@ export function usePhotoTimeline(options: {
     const byId = new Map(updates.map((item) => [item.id, item]));
     const next = commitItems((current) => current.map((item) => byId.get(item.id) ?? item));
     for (const id of ids) {
-      scheduleCacheWrite(id, next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT));
+      scheduleCacheWrite(
+        id,
+        next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT),
+        cursors.current.get(id) ?? null,
+      );
     }
   }, [CACHE_LIMIT, commitItems, ids, scheduleCacheWrite]);
 
@@ -330,6 +375,7 @@ export function usePhotoTimeline(options: {
         scheduleCacheWrite(
           id,
           next.filter((item) => item.channelId === id).slice(0, CACHE_LIMIT),
+          cursors.current.get(id) ?? null,
         );
       }
     },

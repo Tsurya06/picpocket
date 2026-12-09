@@ -158,33 +158,62 @@ export async function putChannelKeyRow(row: ChannelKeyRow): Promise<void> {
   );
 }
 
-/** Last successfully decoded page, so the gallery opens offline. */
+export interface TimelineCacheCursor {
+  readonly id: number;
+  readonly date: number;
+}
+
+export interface TimelineCacheData<T> {
+  readonly items: T[];
+  readonly next?: TimelineCacheCursor | null;
+}
+
+/** Last successfully decoded pages + oldest cursor, so the gallery opens offline. */
 export async function saveTimelineCache(
   channelId: string,
   items: readonly unknown[],
+  next?: TimelineCacheCursor | null,
 ): Promise<void> {
   const db = await open();
   await db.runAsync(
     `INSERT INTO timeline_cache (channelId, payload, updatedAt) VALUES (?, ?, ?)
      ON CONFLICT(channelId) DO UPDATE SET payload = excluded.payload, updatedAt = excluded.updatedAt`,
     channelId,
-    JSON.stringify(items),
+    JSON.stringify({ items, next: next ?? null }),
     Date.now(),
   );
 }
 
-export async function loadTimelineCache<T>(channelId: string): Promise<T[]> {
+export async function loadTimelineCache<T>(channelId: string): Promise<TimelineCacheData<T>> {
   const db = await open();
   const row = await db.getFirstAsync<{ payload: string }>(
     'SELECT payload FROM timeline_cache WHERE channelId = ?',
     channelId,
   );
-  if (!row) return [];
+  if (!row) return { items: [] };
   try {
     const parsed: unknown = JSON.parse(row.payload);
-    return Array.isArray(parsed) ? (parsed as T[]) : [];
+    if (Array.isArray(parsed)) {
+      return { items: parsed as T[] };
+    }
+    if (parsed && typeof parsed === 'object' && 'items' in parsed) {
+      const obj = parsed as { items?: unknown; next?: unknown };
+      const items = Array.isArray(obj.items) ? (obj.items as T[]) : [];
+      const rawNext = obj.next;
+      const next =
+        rawNext &&
+        typeof rawNext === 'object' &&
+        typeof (rawNext as { id?: unknown }).id === 'number' &&
+        typeof (rawNext as { date?: unknown }).date === 'number'
+          ? (rawNext as TimelineCacheCursor)
+          : rawNext === null
+            ? null
+            : undefined;
+      return next !== undefined ? { items, next } : { items };
+    }
+    return { items: [] };
   } catch {
-    return [];
+    return { items: [] };
   }
 }
 
@@ -333,6 +362,22 @@ export async function markFolderFilesDeletedByMessageIds(
     `UPDATE folder_files SET deletedAt = ?
      WHERE channelId = ? AND messageId IN (${placeholders})`,
     Date.now(),
+    channelId,
+    ...messageIds,
+  );
+}
+
+/** Removes index rows whose messages were deleted directly in Telegram. */
+export async function deleteFolderFilesByMessageIds(
+  channelId: string,
+  messageIds: readonly number[],
+): Promise<void> {
+  if (messageIds.length === 0) return;
+  const db = await open();
+  const placeholders = messageIds.map(() => '?').join(', ');
+  await db.runAsync(
+    `DELETE FROM folder_files
+     WHERE channelId = ? AND messageId IN (${placeholders}) AND deletedAt IS NULL`,
     channelId,
     ...messageIds,
   );

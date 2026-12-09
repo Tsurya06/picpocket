@@ -11,6 +11,7 @@ import type { MediaItem } from './types';
 
 export interface UploadedFacts {
   readonly messageId: number;
+  readonly thumbMessageId?: number;
   readonly name: string;
   readonly mime: string;
   readonly kind: 'photo' | 'video' | 'file';
@@ -34,6 +35,7 @@ export function optimisticMediaItem(
     channelId: channel.id,
     channelTitle: channel.title,
     messageId: facts.messageId,
+    ...(facts.thumbMessageId !== undefined ? { thumbMessageId: facts.thumbMessageId } : {}),
     kind: facts.kind,
     source: facts.source,
     takenAt: facts.takenAt,

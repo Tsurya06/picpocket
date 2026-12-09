@@ -18,7 +18,7 @@ import type { FolderSyncController } from '../lib/folders/useFolderSync';
 import { normalizeSyncTime } from '../lib/schedule';
 import { NativeIge } from '../../modules/native-ige';
 import { useStyles, useTheme, type Palette } from '../theme';
-import { Chip, Row, Segmented, Toggle } from '../ui';
+import { Button, Chip, ProgressBar, Row, Segmented, Toggle } from '../ui';
 import { BottomDrawer } from './BottomDrawer';
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
@@ -36,10 +36,16 @@ const dateToTime = (date: Date): string =>
 export function BackupSettingsSheet({
   visible,
   controller,
+  batchProgress = null,
+  refreshing = false,
+  onRefresh,
   onClose,
 }: {
   readonly visible: boolean;
   readonly controller: FolderSyncController;
+  readonly batchProgress?: { readonly done: number; readonly total: number } | null;
+  readonly refreshing?: boolean;
+  readonly onRefresh?: () => void;
   readonly onClose: () => void;
 }): JSX.Element {
   const styles = useStyles(createStyles);
@@ -84,6 +90,71 @@ export function BackupSettingsSheet({
         contentContainerStyle={styles.sheet}
       >
         <Text style={styles.title}>Backup settings</Text>
+
+        {controller.progress ? (
+          <ProgressBar
+            fraction={
+              controller.progress.total > 0
+                ? (controller.progress.done + controller.progress.fraction) /
+                  controller.progress.total
+                : 0.15
+            }
+            label={
+              controller.progress.phase === 'scanning'
+                ? controller.progress.done > 0
+                  ? `Finding new photos… (${controller.progress.done} found)`
+                  : 'Finding new photos…'
+                : `Backing up ${Math.min(controller.progress.done + 1, controller.progress.total)} of ${controller.progress.total}…`
+            }
+          />
+        ) : batchProgress ? (
+          <ProgressBar
+            fraction={
+              batchProgress.total > 0 ? batchProgress.done / batchProgress.total : 0
+            }
+            label={`Backing up ${Math.min(batchProgress.done + 1, batchProgress.total)} of ${batchProgress.total}…`}
+          />
+        ) : refreshing ? (
+          <ProgressBar fraction={0.35} label="Checking for new photos…" />
+        ) : controller.notice ? (
+          <Text style={styles.noticeText}>{controller.notice}</Text>
+        ) : null}
+
+        <View style={styles.actionsRow}>
+          <View style={styles.actionItem}>
+            {controller.busy ? (
+              <Button
+                label="Stop"
+                variant="danger"
+                small
+                icon={<Feather name="square" size={13} color={palette.danger} />}
+                onPress={controller.stop}
+              />
+            ) : (
+              <Button
+                label="Back up now"
+                variant="primary"
+                small
+                disabled={settings.folders.length === 0 || refreshing}
+                icon={<Feather name="upload-cloud" size={14} color={palette.accentInk} />}
+                onPress={controller.syncNow}
+              />
+            )}
+          </View>
+          {onRefresh ? (
+            <View style={styles.actionItem}>
+              <Button
+                label={refreshing ? 'Checking…' : 'Check again'}
+                variant="secondary"
+                small
+                busy={refreshing}
+                disabled={controller.busy || refreshing}
+                icon={<Feather name="refresh-cw" size={13} color={palette.ink} />}
+                onPress={onRefresh}
+              />
+            </View>
+          ) : null}
+        </View>
 
           <ScrollView
             horizontal
@@ -226,6 +297,18 @@ const createStyles = (colors: Palette) =>
       fontSize: 19,
       fontWeight: '500',
       color: colors.ink,
+    },
+    noticeText: {
+      fontSize: 13,
+      color: colors.muted,
+    },
+    actionsRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+    },
+    actionItem: {
+      flex: 1,
     },
     foldersRow: {
       gap: 8,

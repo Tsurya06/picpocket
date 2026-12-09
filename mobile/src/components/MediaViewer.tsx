@@ -77,8 +77,11 @@ const emptyLoaded: Loaded = { loading: false, file: null, error: null };
  * when the user taps Save (or HD), and videos/files load when opened.
  */
 function useOriginal(item: MediaItem, current: boolean, forceHd: boolean): Loaded {
-  const needsLoad = item.kind !== 'photo' || forceHd;
+  const needsLoad = !item.localOnly && (item.kind !== 'photo' || forceHd);
   const [state, setState] = useState<Loaded>(() => {
+    if (item.localOnly && item.localUri) {
+      return { loading: false, file: { uri: item.localUri, mimeType: item.mimeType }, error: null };
+    }
     const cached = getCachedOriginalUri(item);
     return cached
       ? { loading: false, file: cached, error: null }
@@ -407,6 +410,7 @@ export interface MediaViewerProps {
   readonly onIndexChange: (index: number) => void;
   readonly onClose: () => void;
   readonly onDelete: (item: MediaItem) => Promise<void>;
+  readonly onUpload?: (item: MediaItem) => void;
 }
 
 export function MediaViewer({
@@ -415,6 +419,7 @@ export function MediaViewer({
   onIndexChange,
   onClose,
   onDelete,
+  onUpload,
 }: MediaViewerProps): React.JSX.Element | null {
   const styles = useStyles(createStyles);
   const { width, height } = useWindowDimensions();
@@ -424,6 +429,7 @@ export function MediaViewer({
   const [hdIds, setHdIds] = useState<ReadonlySet<string>>(() => new Set());
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [infoOpen, setInfoOpen] = useState(false);
   const listRef = useRef<FlatList<MediaItem>>(null);
 
   const [prevIndex, setPrevIndex] = useState(index);
@@ -562,7 +568,7 @@ export function MediaViewer({
               {note ? <Text style={styles.note}>{note}</Text> : null}
               {error ? <Text style={styles.error}>{error}</Text> : null}
               <View style={styles.actions}>
-                {item.kind === 'photo' && !hdIds.has(item.id) && !getCachedOriginalUri(item) ? (
+                {!item.localOnly && item.kind === 'photo' && !hdIds.has(item.id) && !getCachedOriginalUri(item) ? (
                   <Pressable
                     onPress={() =>
                       setHdIds((current) => {
@@ -577,9 +583,27 @@ export function MediaViewer({
                     <Text style={styles.actionLabel}>HD</Text>
                   </Pressable>
                 ) : null}
-                <Pressable onPress={() => void save()} style={styles.action}>
-                  <Feather name="download" size={16} color="#ffffff" />
-                  <Text style={styles.actionLabel}>Save</Text>
+                {item.localOnly && onUpload ? (
+                  <Pressable
+                    onPress={() => {
+                      onUpload(item);
+                      onClose();
+                    }}
+                    style={styles.action}
+                  >
+                    <Feather name="upload-cloud" size={16} color="#ffffff" />
+                    <Text style={styles.actionLabel}>Upload</Text>
+                  </Pressable>
+                ) : null}
+                {!item.localOnly ? (
+                  <Pressable onPress={() => void save()} style={styles.action}>
+                    <Feather name="download" size={16} color="#ffffff" />
+                    <Text style={styles.actionLabel}>Save</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable onPress={() => setInfoOpen((v) => !v)} style={styles.action}>
+                  <Feather name="info" size={16} color="#ffffff" />
+                  <Text style={styles.actionLabel}>Info</Text>
                 </Pressable>
                 <Pressable onPress={confirmDelete} style={styles.action}>
                   <Feather name="trash-2" size={16} color="#ffffff" />
@@ -590,6 +614,48 @@ export function MediaViewer({
                 </Text>
               </View>
             </View>
+            {infoOpen ? (
+              <Pressable style={styles.infoBackdrop} onPress={() => setInfoOpen(false)}>
+                <Pressable style={styles.infoCard} onPress={() => undefined}>
+                  <View style={styles.infoHeader}>
+                    <Text style={styles.infoTitle}>Details</Text>
+                    <Pressable hitSlop={8} onPress={() => setInfoOpen(false)}>
+                      <Feather name="x" size={18} color="#ffffff" />
+                    </Pressable>
+                  </View>
+                  <Text style={styles.infoRow}>
+                    <Text style={styles.infoLabel}>Date: </Text>
+                    {new Date(item.takenAt).toLocaleString()}
+                  </Text>
+                  <Text style={styles.infoRow} numberOfLines={2}>
+                    <Text style={styles.infoLabel}>Name: </Text>
+                    {item.fileName}
+                  </Text>
+                  {item.width > 0 && item.height > 0 ? (
+                    <Text style={styles.infoRow}>
+                      <Text style={styles.infoLabel}>Resolution: </Text>
+                      {item.width} × {item.height}
+                    </Text>
+                  ) : null}
+                  <Text style={styles.infoRow}>
+                    <Text style={styles.infoLabel}>Size: </Text>
+                    {item.size > 0 ? formatBytes(item.size) : 'Unknown'}
+                  </Text>
+                  <Text style={styles.infoRow}>
+                    <Text style={styles.infoLabel}>Type: </Text>
+                    {item.mimeType || item.kind}
+                  </Text>
+                  <Text style={styles.infoRow}>
+                    <Text style={styles.infoLabel}>Backup: </Text>
+                    {item.localOnly
+                      ? 'On this phone only (Not backed up)'
+                      : item.source === 'vault'
+                        ? 'Encrypted in Telegram Vault'
+                        : 'Stored in Telegram'}
+                  </Text>
+                </Pressable>
+              </Pressable>
+            ) : null}
           </>
         ) : null}
       </View>
@@ -675,4 +741,27 @@ const createStyles = (colors: Palette) =>
       maxWidth: '90%',
     },
     fileName: { color: '#ffffff', fontSize: 14, fontWeight: '500', textAlign: 'center' },
+    infoBackdrop: {
+      ...StyleSheet.absoluteFill,
+      backgroundColor: 'rgba(0,0,0,0.55)',
+      justifyContent: 'flex-end',
+      padding: space(4),
+    },
+    infoCard: {
+      backgroundColor: '#16181d',
+      borderRadius: radius.lg,
+      padding: space(4),
+      gap: space(2),
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: 'rgba(255,255,255,0.14)',
+    },
+    infoHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      marginBottom: space(1),
+    },
+    infoTitle: { color: '#ffffff', fontSize: 16, fontWeight: '600' },
+    infoRow: { color: '#e5e7eb', fontSize: 13, lineHeight: 19 },
+    infoLabel: { color: 'rgba(255,255,255,0.55)', fontWeight: '500' },
   });

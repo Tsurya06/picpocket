@@ -19,7 +19,6 @@ import {
   FloatingGlassTabBar,
   type FloatingTabItem,
 } from '../../components/FloatingGlassTabBar';
-import { OnPhoneScreen } from '../../screens/OnPhoneScreen';
 import { SettingsScreen } from '../../screens/SettingsScreen';
 import { VaultScreen } from '../../screens/VaultScreen';
 import { useStyles, useTheme, type Palette } from '../../theme';
@@ -27,16 +26,15 @@ import { useStyles, useTheme, type Palette } from '../../theme';
 const AnimatedPagerView = Animated.createAnimatedComponent(PagerView);
 
 const TABS: readonly FloatingTabItem[] = [
-  { key: 'vault', label: 'Vault', icon: 'folder' },
-  { key: 'phone', label: 'On Phone', icon: 'smartphone' },
+  { key: 'photos', label: 'Photos', icon: 'image' },
   { key: 'settings', label: 'Settings', icon: 'settings' },
 ];
 
 export default function SwipeableTabsScreen(): JSX.Element {
   const styles = useStyles(createStyles);
   const pagerRef = useRef<PagerView>(null);
-  const scrollPosition = useRef(new Animated.Value(0)).current;
-  const scrollOffset = useRef(new Animated.Value(0)).current;
+  const [scrollPosition] = useState(() => new Animated.Value(0));
+  const [scrollOffset] = useState(() => new Animated.Value(0));
   const scrollProgress = useMemo(
     () => Animated.add(scrollPosition, scrollOffset),
     [scrollOffset, scrollPosition],
@@ -84,7 +82,6 @@ export default function SwipeableTabsScreen(): JSX.Element {
     // RN 0.88; one post-commit delay is enough to stay off the first frame.
     const timer = setTimeout(() => {
       mountPage(1);
-      mountPage(2);
     }, 300);
     return () => clearTimeout(timer);
   }, [mountPage]);
@@ -118,19 +115,15 @@ export default function SwipeableTabsScreen(): JSX.Element {
         onPageScroll={handlePageScroll}
         onPageSelected={handlePageSelected}
       >
-        <View key="vault" style={styles.page} collapsable={false}>
-          <VaultScreen />
-        </View>
-        <View key="phone" style={styles.page} collapsable={false}>
-          {mounted.has(1) ? (
-            <OnPhoneScreen active={visibleIndex === 1} />
-          ) : (
-            <TabPlaceholder icon="smartphone" label="On Phone" />
-          )}
+        <View key="photos" style={styles.page} collapsable={false}>
+          <VaultScreen
+            active={visibleIndex === 0}
+            onOpenSettings={() => handleSelectTab(1)}
+          />
         </View>
         <View key="settings" style={styles.page} collapsable={false}>
-          {mounted.has(2) ? (
-            <SettingsScreen active={visibleIndex === 2} />
+          {mounted.has(1) ? (
+            <SettingsScreen active={visibleIndex === 1} />
           ) : (
             <TabPlaceholder icon="settings" label="Settings" />
           )}

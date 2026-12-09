@@ -20,8 +20,8 @@ export interface MonthGroup {
 }
 
 export const GALLERY_GAP = 2;
-const MONTH_ROW = 56;
-const DAY_ROW = 34;
+export const MONTH_ROW = 56;
+export const DAY_ROW = 38;
 const MIN_ASPECT = 0.5;
 const MAX_ASPECT = 2.5;
 
